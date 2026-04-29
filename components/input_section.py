@@ -12,7 +12,7 @@ from dash import html, dcc, Input, Output, State, callback, no_update
 from PIL import Image
 
 from components.chart_image import create_chart_image_layout, register_callbacks as register_chart_image_callbacks, encode_image
-from components.question_analysis import create_question_analysis_layout, register_callbacks as register_question_analysis_callbacks
+from components.question_analysis import create_question_analysis_layout, create_quick_analysis_buttons, register_callbacks as register_question_analysis_callbacks
 from utils.dataset_scanner import get_samples_for_dataset
 
 logger = logging.getLogger(__name__)
@@ -30,7 +30,10 @@ def create_input_section():
             dbc.Col([
                 create_question_analysis_layout()
             ], width=6)
-        ], className="g-3 mb-4")
+        ], className="g-3 mb-4"),
+        
+        # Quick Analysis Buttons
+        create_quick_analysis_buttons()
     ])
 
 

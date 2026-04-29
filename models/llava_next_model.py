@@ -13,7 +13,7 @@ import logging
 import time
 
 from models.base_model import BaseChartQAModel, AttentionOutput, ModelPrediction
-from config import ModelConfig
+from config import ModelConfig, APP_CONFIG
 
 logger = logging.getLogger(__name__)
 
@@ -40,12 +40,7 @@ class LLaVANextModel(BaseChartQAModel):
         self.processor: Optional[LlavaNextProcessor] = None
         self.model: Optional[LlavaNextForConditionalGeneration] = None
         self._supports_cross_attention = True
-        
-        # If we have multiple GPUs, prefer GPU 1 to avoid conflicts with GPU 0
-        if device is None and torch.cuda.is_available() and torch.cuda.device_count() >= 2:
-            # Set default CUDA device to GPU 1 if available
-            torch.cuda.set_device(1)
-            logger.info("Multiple GPUs detected - setting default CUDA device to GPU 1")
+
         
     def load_model(self) -> None:
         """Load the LLaVA-NeXT model and processor."""
@@ -56,6 +51,8 @@ class LLaVANextModel(BaseChartQAModel):
         try:
             logger.info(f"Loading LLaVA-NeXT model from {self.config.local_dir}")
             
+            # Device already resolved by base class _resolve_device()
+            
             # Load processor
             self.processor = LlavaNextProcessor.from_pretrained(
                 str(self.config.local_dir),
@@ -64,13 +61,15 @@ class LLaVANextModel(BaseChartQAModel):
             )
             
             # Determine torch dtype based on device
-            torch_dtype = torch.float16 if self.device == "cuda" else torch.float32
+            torch_dtype = torch.float16 if "cuda" in self.device else torch.float32
             
             # Load model with device mapping
+            # Note: Do NOT use low_cpu_mem_usage=True with device_map — it causes
+            # accelerate to create meta tensors that fail to materialize.
+            # device_map already handles memory-efficient loading.
             model_kwargs = {
                 "local_files_only": True,
                 "torch_dtype": torch_dtype,
-                "low_cpu_mem_usage": True,
                 "trust_remote_code": True,
                 "attn_implementation": "eager"  # Enable attention extraction
             }
@@ -82,7 +81,7 @@ class LLaVANextModel(BaseChartQAModel):
                 from transformers import BitsAndBytesConfig
                 
                 # Check if we're on CUDA and have multiple GPUs
-                if self.device == "cuda" and torch.cuda.is_available():
+                if "cuda" in self.device and torch.cuda.is_available():
                     num_gpus = torch.cuda.device_count()
                     
                     if num_gpus >= 2:
@@ -106,34 +105,26 @@ class LLaVANextModel(BaseChartQAModel):
                 logger.info("BitsAndBytes not available - loading in float16 (install bitsandbytes for lower memory usage)")
             
             # Add device mapping for CUDA
-            if self.device == "cuda" and torch.cuda.is_available():
+            if "cuda" in self.device and torch.cuda.is_available():
                 num_gpus = torch.cuda.device_count()
                 
-                if num_gpus >= 2:
-                    # Use GPU 1 exclusively to avoid Jupyter kernel memory on GPU 0
-                    # This provides maximum clean memory for attention extraction
-                    logger.info(f"Detected {num_gpus} GPUs - loading model entirely on GPU 1")
-                    logger.info("GPU 1 selected to avoid conflicts with GPU 0 (Jupyter kernel)")
-                    
-                    # Force ALL model components to GPU 1
-                    model_kwargs["device_map"] = {"": 1}  # Empty string means "all components"
-                    
-                    logger.info("Model will be loaded entirely on GPU 1 (24GB available)")
-                else:
-                    # Single GPU - use auto mapping
+                if APP_CONFIG.allow_multi_gpu and num_gpus > 1:
                     model_kwargs["device_map"] = "auto"
-                    logger.info("Single GPU detected - using auto device mapping")
+                    logger.info(f"Multi-GPU enabled: Using {num_gpus} GPUs with auto device mapping")
+                else:
+                    target_gpu = APP_CONFIG.force_gpu_id if APP_CONFIG.force_gpu_id is not None else 0
+                    if target_gpu >= num_gpus:
+                        raise RuntimeError(f"Requested GPU {target_gpu} not available. Only {num_gpus} GPUs detected.")
+                    model_kwargs["device_map"] = {"": f"cuda:{target_gpu}"}
+                    logger.info(f"Single GPU mode: Using cuda:{target_gpu}")
             
             self.model = LlavaNextForConditionalGeneration.from_pretrained(
                 str(self.config.local_dir),
                 **model_kwargs
             )
             
-            # Enable gradient checkpointing to reduce memory usage during attention extraction
-            # This trades compute for memory by not storing all intermediate activations
-            if hasattr(self.model, 'gradient_checkpointing_enable'):
-                self.model.gradient_checkpointing_enable()
-                logger.info("Gradient checkpointing enabled - reduces memory usage for attention extraction")
+            # Note: gradient_checkpointing is a training optimization that has no effect
+            # in eval mode with torch.no_grad(), so we don't enable it here.
             
             # Set eval mode
             self.model.eval()
@@ -244,7 +235,7 @@ class LLaVANextModel(BaseChartQAModel):
             ).strip()
             
             # Calculate confidence from generation scores
-            confidence = self._calculate_confidence(outputs.scores) if hasattr(outputs, 'scores') and outputs.scores else 0.8
+            confidence = self._calculate_confidence(outputs.scores) if hasattr(outputs, 'scores') and outputs.scores else 0.5
             
             processing_time = time.time() - start_time
             
@@ -284,7 +275,7 @@ class LLaVANextModel(BaseChartQAModel):
         """Calculate confidence score from generation scores."""
         try:
             if not scores:
-                return 0.8
+                return 0.5
             
             confidences = []
             for step_scores in scores:
@@ -297,7 +288,7 @@ class LLaVANextModel(BaseChartQAModel):
             return float(avg_confidence)
             
         except Exception:
-            return 0.8
+            return 0.5
     
     def extract_attention(self, image: Union[Image.Image, str], question: str) -> AttentionOutput:
         """
@@ -392,6 +383,10 @@ class LLaVANextModel(BaseChartQAModel):
                     
                     logger.info(f"Extracted attention from {len(attentions_data)} layers")
                     
+                    # Save layer/head counts before we process and potentially free data
+                    _layer_count = len(attentions_data)
+                    _head_count = attentions_data[0].shape[1] if _layer_count > 0 and attentions_data[0] is not None else None
+                    
                     # Process attention to extract cross-modal patterns
                     # This will move attention tensors to CPU and free GPU memory
                     cross_attention, image_token_indices = self._extract_cross_modal_attention(
@@ -400,9 +395,8 @@ class LLaVANextModel(BaseChartQAModel):
                         inputs.get('pixel_values')
                     )
                     
-                    # Immediately free the attention tensors and outputs to release GPU memory
+                    # Immediately free the attention tensors to release GPU memory
                     del attentions_data
-                    del outputs
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
                     
@@ -438,13 +432,9 @@ class LLaVANextModel(BaseChartQAModel):
                 inputs.get('pixel_values')
             )
             
-            # Count layers and heads if attention is available
-            layer_count = None
-            head_count = None
-            if attentions_data:
-                layer_count = len(attentions_data)
-                if layer_count > 0 and attentions_data[0] is not None:
-                    head_count = attentions_data[0].shape[1]
+            # _layer_count and _head_count were set inside the try block above
+            layer_count = getattr(self, '_tmp_layer_count', _layer_count) if '_layer_count' in locals() else None
+            head_count = getattr(self, '_tmp_head_count', _head_count) if '_head_count' in locals() else None
             
             logger.info(f"Successfully extracted attention: {layer_count} layers, {head_count} heads")
             
@@ -594,7 +584,7 @@ class LLaVANextModel(BaseChartQAModel):
             # Process attention matrices efficiently to avoid OOM
             # Strategy: Only use last 8 layers for memory efficiency
             num_layers = len(attentions)
-            layers_to_use = max(8, num_layers // 4)  # Use last 25% or minimum 8 layers
+            layers_to_use = min(8, num_layers)  # Use at most 8 layers for memory efficiency
             start_layer = max(0, num_layers - layers_to_use)
             
             logger.info(f"Using layers {start_layer}-{num_layers-1} (last {layers_to_use} layers) for attention extraction")
@@ -635,13 +625,11 @@ class LLaVANextModel(BaseChartQAModel):
             # Result shape: [num_text_tokens, num_image_tokens]
             cross_modal_attn = avg_layer_attn[text_token_indices_tensor, :][:, image_token_indices_tensor]
             
-            # Convert to numpy
-            cross_modal_np = cross_modal_attn.numpy()
+            logger.info(f"Extracted cross-modal attention matrix: {cross_modal_attn.shape}")
+            logger.info(f"Attention range: [{cross_modal_attn.min():.6f}, {cross_modal_attn.max():.6f}]")
             
-            logger.info(f"Extracted cross-modal attention matrix: {cross_modal_np.shape}")
-            logger.info(f"Attention range: [{cross_modal_np.min():.6f}, {cross_modal_np.max():.6f}]")
-            
-            return cross_modal_np, image_token_indices
+            # Return as torch.Tensor to match AttentionOutput type contract
+            return cross_modal_attn, image_token_indices
             
         except Exception as e:
             logger.error(f"Error extracting cross-modal attention: {e}")
@@ -762,23 +750,32 @@ class LLaVANextModel(BaseChartQAModel):
             Tuple of (patch_coordinates, image_size)
         """
         image_size = image.size  # (width, height)
+        img_w, img_h = image_size
         
-        # LLaVA-NeXT typically uses a grid of patches
-        # Default grid size varies based on image resolution
-        # Common configuration: 24x24 patches for high-res images
+        # LLaVA-NeXT uses 14x14 patches on images typically resized to 672x672
+        # The grid size depends on the processed image resolution
+        patch_size = getattr(self.config, 'patch_size', 14)
+        if isinstance(patch_size, (list, tuple)):
+            patch_size = patch_size[0]
         
-        if pixel_values is not None:
-            # Try to infer grid size from pixel values
-            # LLaVA-NeXT uses variable grid sizes based on image aspect ratio
-            grid_h, grid_w = 24, 24  # Default fallback
+        # Determine grid size from pixel values if available
+        vision_size = getattr(self.config, 'max_image_size', (672, 672))
+        if isinstance(vision_size, (list, tuple)):
+            vision_size = vision_size[0]
         else:
-            grid_h, grid_w = 24, 24
+            vision_size = 672
         
-        # Generate patch coordinates
-        patch_coords = [
-            (i % grid_w, i // grid_w)
-            for i in range(grid_h * grid_w)
-        ]
+        grid_h = grid_w = vision_size // patch_size  # e.g., 672/14 = 48
+        
+        # Generate patch coordinates as PIXEL positions (not grid indices)
+        patch_coords = []
+        for i in range(grid_h * grid_w):
+            gx = i % grid_w
+            gy = i // grid_w
+            # Map grid position to actual image pixel coordinates
+            px = int((gx + 0.5) * img_w / grid_w)
+            py = int((gy + 0.5) * img_h / grid_h)
+            patch_coords.append((px, py))
         
         return patch_coords, image_size
         
@@ -863,3 +860,66 @@ class LLaVANextModel(BaseChartQAModel):
                 pass
             
         return info
+
+    def get_supported_features(self) -> List[str]:
+        """Get list of supported explainability features."""
+        return [
+            "cross_modal_attention",
+            "attention_extraction",
+            "token_importance",
+            "confidence_estimation",
+            "advanced_statistical_analysis",
+            "attention_flow_analysis",
+            "layer_wise_analysis",
+            "multi_head_analysis",
+            "attention_rollout",
+            "token_importance_ranking",
+            "attention_entropy",
+            "llava_next_architecture",
+        ]
+
+    def run_advanced_analysis(self, analysis_type: str, image: Union[Image.Image, str],
+                            question: str, **kwargs) -> Dict[str, Any]:
+        """
+        Run advanced analysis on the model's attention patterns.
+
+        Args:
+            analysis_type: Type of analysis to run
+            image: PIL Image or path to image file
+            question: Question text
+            **kwargs: Additional analysis parameters
+
+        Returns:
+            Dictionary containing analysis results
+        """
+        if not self.is_loaded:
+            raise RuntimeError("Model not loaded. Call load_model() first.")
+
+        # Extract attention data first
+        attention_output = self.extract_attention(image, question)
+
+        # Import analysis manager
+        from components.advanced_analysis import AdvancedAnalysisManager
+        analysis_manager = AdvancedAnalysisManager()
+
+        # Process image for analysis
+        processed_image = self.preprocess_image(image)
+
+        # Run the requested analysis
+        analysis_result = analysis_manager.run_analysis(
+            analysis_type=analysis_type,
+            attention_output=attention_output,
+            image=processed_image,
+            question=question,
+            **kwargs
+        )
+
+        return {
+            'analysis_type': analysis_result.analysis_type,
+            'title': analysis_result.title,
+            'description': analysis_result.description,
+            'metrics': analysis_result.metrics,
+            'insights': analysis_result.insights,
+            'visualization_data': analysis_result.visualization.to_dict() if analysis_result.visualization else None,
+            'raw_data': analysis_result.raw_data
+        }

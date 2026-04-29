@@ -27,56 +27,103 @@ class UniChartModel(BaseChartQAModel):
         super().__init__(model_config, device)
         self.model_name = "unichart"
     
+    def _safe_dtype_conversion(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Override: keep tensors in float32 since UniChart is loaded in float32.
+        
+        The base class converts float32 → float16 on CUDA, but UniChart's weights
+        are float32 so the inputs must stay float32 to avoid dtype mismatches.
+        """
+        return tensor
+    
+    def _resolve_model_path(self) -> str:
+        """Resolve the best model path, preferring original HF cache weights.
+        
+        The download script re-saves models with model.save_pretrained() which
+        can corrupt special token embeddings (e.g. <extract_data_table>) when
+        the transformers version differs from the original. This method detects
+        the original HF cache snapshot and uses it instead.
+        
+        Returns:
+            Path to the directory containing the best model weights.
+        """
+        base_dir = self.config.local_dir
+        
+        # Look for HuggingFace cache subdirectories (models--org--name format)
+        for subdir in base_dir.iterdir():
+            if subdir.is_dir() and subdir.name.startswith("models--"):
+                refs_main = subdir / "refs" / "main"
+                if refs_main.exists():
+                    commit_hash = refs_main.read_text().strip()
+                    snapshot_dir = subdir / "snapshots" / commit_hash
+                    
+                    if snapshot_dir.exists():
+                        # Check if this snapshot has model weights
+                        has_weights = (
+                            list(snapshot_dir.glob("*.bin")) +
+                            list(snapshot_dir.glob("*.safetensors"))
+                        )
+                        if has_weights:
+                            console.print(f"[green]✓ Found original HF cache weights at: {snapshot_dir.name}[/green]")
+                            console.print(f"[green]  Using original weights instead of re-saved copy[/green]")
+                            return str(snapshot_dir)
+        
+        # Fallback to the configured local directory
+        return str(base_dir)
+
     def load_model(self) -> None:
         """Load UniChart model, processor, and tokenizer."""
         try:
             console.print(f"Loading UniChart from {self.config.local_dir}")
             
-            # Check CUDA availability
-            if not torch.cuda.is_available():
+            # Device already resolved by base class _resolve_device()
+            if "cuda" in self.device and not torch.cuda.is_available():
                 raise RuntimeError("CUDA not available. UniChart requires GPU.")
+            
+            # Resolve the best model path (prefer original HF cache over re-saved)
+            model_path = self._resolve_model_path()
+            console.print(f"[blue]Using model path: {model_path}[/blue]")
             
             # Load processor (use DonutProcessor for official compatibility)
             try:
                 self.processor = DonutProcessor.from_pretrained(
-                    str(self.config.local_dir),
+                    model_path,
                     local_files_only=True
                 )
-                print("✓ Using DonutProcessor (official)")
+                print("Using DonutProcessor (official)")
             except Exception:
                 # Fallback to AutoProcessor if DonutProcessor fails
                 self.processor = AutoProcessor.from_pretrained(
-                    str(self.config.local_dir),
+                    model_path,
                     local_files_only=True
                 )
-                print("✓ Using AutoProcessor (fallback)")
+                print("Using AutoProcessor (fallback)")
             
-            # Load model WITH attn_implementation set to 'eager' to support output_attentions
-            # This is CRITICAL - SDPA doesn't support output_attentions
+            # Load model in float32 directly onto the target device.
+            # Use device_map={"": device} to place all params on one device,
+            # avoiding meta tensor issues that occur with .to() when accelerate is installed.
             self.model = VisionEncoderDecoderModel.from_pretrained(
-                str(self.config.local_dir),
+                model_path,
                 local_files_only=True,
-                torch_dtype=torch.float16 if self.device == "cuda" else torch.float32,
-                attn_implementation="eager"  # CRITICAL: Required for attention extraction
+                torch_dtype=torch.float32,
+                device_map={"": self.device},
+                attn_implementation="eager"
             )
-            print("✓ Successfully loaded as VisionEncoderDecoder model with eager attention")
+            print(f"Loaded in float32 on {self.device}")
             
-            # Move to device and set to eval mode
-            self.model = self.model.to(self.device)
             self.model.eval()
-            print(f"✓ Model moved to {self.device}")
+            print(f"Model ready on {self.device}")
             
             # Enable cross-attention output in decoder config
             if hasattr(self.model, 'decoder') and hasattr(self.model.decoder, 'config'):
                 self.model.decoder.config.output_attentions = True
                 self.model.decoder.config.output_hidden_states = True
-                console.print(f"[blue]🔧 Enabled attention outputs in decoder config[/blue]")
+                print("Enabled attention outputs in decoder config")
             
             # Set tokenizer (often same as processor tokenizer)
             self.tokenizer = self.processor.tokenizer
             
             self.is_loaded = True
-            console.print(f"✓ UniChart loaded successfully")
+            console.print("UniChart loaded successfully")
             
         except Exception as e:
             console.print(f"[red]Failed to load UniChart: {e}[/red]")
@@ -183,6 +230,87 @@ class UniChartModel(BaseChartQAModel):
                 confidence=0.0,
                 processing_time=time.time() - start_time
             )
+    
+    def extract_data_table(self, image: Union[Image.Image, str]) -> str:
+        """
+        Extract the underlying data table from a chart image using UniChart's
+        <extract_data_table> pretraining task.
+        
+        Args:
+            image: PIL Image or path to image file
+            
+        Returns:
+            Extracted table as a string
+        """
+        if not self.is_loaded:
+            raise RuntimeError("Model not loaded. Call load_model() first.")
+        
+        # Validate image
+        if isinstance(image, str):
+            image = Image.open(image).convert("RGB")
+        elif isinstance(image, Image.Image):
+            image = image.convert("RGB")
+        
+        try:
+            # Official prompt format requires <s_answer> after ALL task tokens
+            # See: https://huggingface.co/ahmed-masry/unichart-base-960
+            input_prompt = "<extract_data_table> <s_answer>"
+            
+            # Process image and decoder input
+            pixel_values = self.processor(
+                images=image,
+                return_tensors="pt"
+            ).pixel_values
+            
+            decoder_input_ids = self.processor.tokenizer(
+                input_prompt,
+                add_special_tokens=False,
+                return_tensors="pt"
+            ).input_ids
+            
+            # Move to device
+            pixel_values = self._safe_dtype_conversion(pixel_values).to(self.device)
+            decoder_input_ids = decoder_input_ids.to(self.device)
+            
+            # Generate table
+            # no_repeat_ngram_size=3 prevents degenerate repetitive output
+            # caused by transformers>4.28.1 (UniChart requires 4.28.1)
+            with torch.no_grad():
+                outputs = self.model.generate(
+                    pixel_values,
+                    decoder_input_ids=decoder_input_ids,
+                    max_length=512,
+                    early_stopping=True,
+                    pad_token_id=self.processor.tokenizer.pad_token_id,
+                    eos_token_id=self.processor.tokenizer.eos_token_id,
+                    use_cache=True,
+                    num_beams=4,
+                    bad_words_ids=[[self.processor.tokenizer.unk_token_id]],
+                    no_repeat_ngram_size=3,
+                    return_dict_in_generate=True,
+                )
+            
+            # Decode — use official parsing: split on <s_answer> to get the result
+            sequence = self.processor.batch_decode(outputs.sequences)[0]
+            sequence = sequence.replace(
+                self.processor.tokenizer.eos_token, ""
+            ).replace(
+                self.processor.tokenizer.pad_token, ""
+            )
+            
+            # Parse output: everything after <s_answer> is the actual table
+            if "<s_answer>" in sequence:
+                sequence = sequence.split("<s_answer>")[-1].strip()
+            else:
+                # Fallback: remove task tags
+                sequence = sequence.replace("<extract_data_table>", "").strip()
+            
+            console.print(f"[green]✓ Extracted data table ({len(sequence)} chars)[/green]")
+            return sequence
+            
+        except Exception as e:
+            console.print(f"[red]Data table extraction failed: {e}[/red]")
+            return f"Error: {str(e)}"
     
     def extract_attention(self, image: Union[Image.Image, str], question: str) -> AttentionOutput:
         """
@@ -359,30 +487,27 @@ class UniChartModel(BaseChartQAModel):
         if cross_attentions and len(cross_attentions) > 0:
             console.print(f"[green]✓ Found cross_attentions: {len(cross_attentions)} layers[/green]")
             try:
-                # Use the last layer's cross attention
-                last_layer_cross_attn = cross_attentions[-1]  # [batch, heads, seq_len, encoder_seq_len]
+                # Stack ALL layers to preserve multi-layer/multi-head data
+                # Each layer tensor has shape [batch, heads, seq_len, encoder_seq_len]
+                valid_layers = []
+                for layer_idx, layer_attn in enumerate(cross_attentions):
+                    if layer_attn is not None and torch.is_tensor(layer_attn) and layer_attn.numel() > 0:
+                        valid_layers.append(layer_attn[0])  # Remove batch dim → [heads, seq, enc_seq]
                 
-                if last_layer_cross_attn is not None:
-                    console.print(f"[blue]Cross attention shape: {last_layer_cross_attn.shape}[/blue]")
-                    console.print(f"[blue]Cross attention type: {type(last_layer_cross_attn)}[/blue]")
+                if valid_layers:
+                    # Stack into [layers, heads, seq_len, encoder_seq_len]
+                    cross_attention = torch.stack(valid_layers, dim=0)
+                    console.print(f"[blue]Cross attention stacked shape: {cross_attention.shape}[/blue]")
                     
-                    # Check if it's actually a tensor with data
-                    if torch.is_tensor(last_layer_cross_attn) and last_layer_cross_attn.numel() > 0:
-                        # Average across heads for simplicity
-                        cross_attention = last_layer_cross_attn.mean(dim=1)  # [batch, seq_len, encoder_seq_len]
-                        cross_attention = cross_attention[0]  # Remove batch dimension
-                        
-                        # Verify we have meaningful data
-                        if cross_attention.max().item() > 0:
-                            console.print(f"[green]✓ Extracted real cross-attention: {cross_attention.shape}[/green]")
-                            console.print(f"[green]  Stats: min={cross_attention.min():.4f}, max={cross_attention.max():.4f}, mean={cross_attention.mean():.4f}[/green]")
-                        else:
-                            console.print(f"[yellow]⚠️ Cross-attention all zeros[/yellow]")
-                            cross_attention = None
+                    # Verify we have meaningful data
+                    if cross_attention.max().item() > 0:
+                        console.print(f"[green]✓ Extracted multi-layer cross-attention: {cross_attention.shape}[/green]")
+                        console.print(f"[green]  Stats: min={cross_attention.min():.4f}, max={cross_attention.max():.4f}, mean={cross_attention.mean():.4f}[/green]")
                     else:
-                        console.print(f"[yellow]⚠️ Cross-attention tensor is empty or invalid[/yellow]")
+                        console.print(f"[yellow]⚠️ Cross-attention all zeros[/yellow]")
+                        cross_attention = None
                 else:
-                    console.print(f"[yellow]⚠️ Cross-attention is None[/yellow]")
+                    console.print(f"[yellow]⚠️ No valid cross-attention layers found[/yellow]")
             except Exception as e:
                 console.print(f"[yellow]Cross attention extraction failed: {e}[/yellow]")
                 import traceback
@@ -549,7 +674,10 @@ class UniChartModel(BaseChartQAModel):
             "advanced_statistical_analysis",
             "attention_flow_analysis",
             "layer_wise_analysis",
-            "multi_head_analysis"
+            "multi_head_analysis",
+            "attention_rollout",
+            "token_importance_ranking",
+            "attention_entropy"
         ]
     
     def run_advanced_analysis(self, analysis_type: str, image: Union[Image.Image, str], 

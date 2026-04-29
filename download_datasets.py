@@ -286,12 +286,28 @@ class DatasetDownloader:
                 console.print(f"[yellow]Warning: Failed to save image for {image_filename}: {e}[/yellow]")
                 processed["image_path"] = None
         
-        # Add additional metadata
+        # Add additional metadata (skip non-serializable values like PIL Images)
         processed["example_id"] = example.get("id", f"{split}_{index}")
-        processed["metadata"] = {
-            k: v for k, v in example.items() 
-            if k not in ["question", "answer", "image", "chart_type", "source", "id"]
-        }
+        safe_metadata = {}
+        skip_keys = {"question", "answer", "image", "chart_type", "source", "id", "query"}
+        for k, v in example.items():
+            if k in skip_keys:
+                continue
+            # Only keep JSON-serializable scalar types
+            if isinstance(v, (str, int, float, bool, type(None))):
+                safe_metadata[k] = v
+            elif isinstance(v, (list, tuple)):
+                # Keep lists only if all elements are serializable
+                if all(isinstance(item, (str, int, float, bool, type(None))) for item in v):
+                    safe_metadata[k] = list(v)
+            elif isinstance(v, dict):
+                # Keep dicts only if all values are serializable
+                try:
+                    json.dumps(v)
+                    safe_metadata[k] = v
+                except (TypeError, ValueError):
+                    pass
+        processed["metadata"] = safe_metadata
         
         return processed
     

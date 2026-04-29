@@ -2,6 +2,7 @@
 Model manager for handling multiple chart QA models with dynamic loading.
 """
 import importlib
+import gc
 import os
 import time
 import threading
@@ -48,6 +49,24 @@ class ModelManager:
             console.print("[yellow]Warning: UniChart ChartQA model not available[/yellow]")
 
         try:
+            from .matcha_model import MatChaModel
+            self._model_classes["matcha_chartqa"] = MatChaModel
+        except ImportError:
+            console.print("[yellow]Warning: MatCha model not available[/yellow]")
+
+        try:
+            from .deplot_model import DePlotModel
+            self._model_classes["deplot"] = DePlotModel
+        except ImportError:
+            console.print("[yellow]Warning: DePlot model not available[/yellow]")
+
+        try:
+            from .chartgemma_model import ChartGemmaModel
+            self._model_classes["chartgemma"] = ChartGemmaModel
+        except ImportError:
+            console.print("[yellow]Warning: ChartGemma model not available[/yellow]")
+
+        try:
             from .llava_model import LLaVAModel
             self._model_classes["llava_v1_5_7b"] = LLaVAModel
         except ImportError:
@@ -64,11 +83,6 @@ class ModelManager:
             self._model_classes["llava_next_mistral_7b"] = LLaVANextModel
         except ImportError:
             console.print("[yellow]Warning: LLaVA-NeXT model not available[/yellow]")
-        
-        # Note: Other Chart QA models (Donut) will use base implementations initially
-        # Specific model classes can be created later for better optimization
-        
-        # Add more models as they become available
     
     def _start_cleanup_thread(self) -> None:
         """Start the background thread for cleaning up inactive models."""
@@ -353,15 +367,17 @@ class ModelManager:
         
         try:
             console.print(f"Loading model: {model_config.name}")
-            console.print(f"Device: {device or 'auto'}")
             
             # Create and load model
             model = model_class(model_config, device)
+            
+            console.print(f"Device: {model.device}")
+            
             model.load_model()
             
             # Cache the loaded model
             self._loaded_models[model_id] = model
-            self._update_model_usage(model_id)  # Track initial load time
+            self._update_model_usage(model_id)
             
             console.print(f"✓ Successfully loaded {model_config.name}")
             return model
@@ -372,6 +388,7 @@ class ModelManager:
             if ("out of memory" in error_msg or "cuda" in error_msg or "cudnn" in error_msg):
                 console.print("[yellow]Memory error detected while loading model. Freeing memory and retrying once...[/yellow]")
                 self._free_memory_for_new_model(keep_models=[])
+                gc.collect()
                 try:
                     model = model_class(model_config, device)
                     model.load_model()
@@ -381,9 +398,15 @@ class ModelManager:
                     return model
                 except Exception as e2:
                     console.print(f"[red]Retry failed for {model_config.name}: {e2}[/red]")
+                    # Ensure GPU is clean even after retry failure
+                    gc.collect()
+                    self._clear_cuda_memory()
                     raise RuntimeError(f"Model loading failed after memory cleanup: {e2}")
             else:
                 console.print(f"[red]✗ Failed to load {model_config.name}: {e}[/red]")
+                # Always clean up GPU on any load failure
+                gc.collect()
+                self._clear_cuda_memory()
                 raise RuntimeError(f"Model loading failed: {e}")
     
     def unload_model(self, model_id: str) -> bool:
@@ -400,13 +423,16 @@ class ModelManager:
             console.print(f"Model {model_id} is not loaded")
             return False
         
-        model = self._loaded_models[model_id]
-        model.unload_model()
-        del self._loaded_models[model_id]
+        model = self._loaded_models.pop(model_id)
+        model.unload_model()  # Base class handles del + gc + CUDA cleanup
+        del model              # Remove last reference from manager
         
         # Clean up usage tracking
-        if model_id in self._model_last_used:
-            del self._model_last_used[model_id]
+        self._model_last_used.pop(model_id, None)
+        
+        # Force GC + CUDA cleanup after removing all references
+        gc.collect()
+        self._clear_cuda_memory()
         
         console.print(f"✓ Unloaded model: {model_id}")
         return True
@@ -464,6 +490,29 @@ class ModelManager:
         
         self._update_model_usage(model_id)  # Track usage on attention extraction
         return model.extract_attention(image, question)
+    
+    def extract_data_table(self, model_id: str, image) -> str:
+        """
+        Extract the underlying data table from a chart image.
+        Only supported by UniChart models.
+        
+        Args:
+            model_id: Model identifier
+            image: PIL Image or path to image file
+            
+        Returns:
+            Extracted table as a string
+            
+        Raises:
+            ValueError: If model doesn't support table extraction
+        """
+        model = self.load_model(model_id)
+        if not hasattr(model, 'extract_data_table'):
+            raise ValueError(f"Model {model_id} does not support data table extraction. "
+                           "This feature is only available for UniChart models.")
+        
+        self._update_model_usage(model_id)
+        return model.extract_data_table(image)
     
     def compare_models(self, model_ids: List[str], image, question: str) -> Dict[str, ModelPrediction]:
         """
@@ -589,12 +638,22 @@ class ModelManager:
                 with open(config_file) as f:
                     model_config = json.load(f)
                 
-                # Basic model type detection (can be improved)
+                # Model type detection based on directory name and config
                 model_name = model_dir.name.lower()
+                model_type_str = model_config.get("model_type", "")
+                architectures = model_config.get("architectures", [])
+                arch_str = " ".join(architectures).lower() if architectures else ""
+
                 if "unichart" in model_name:
                     model_type = ModelType.UNICHART
-                elif "pix2struct" in model_name:
-                    model_type = ModelType.VISION_TRANSFORMER
+                elif any(kw in model_name for kw in ("matcha", "deplot", "pix2struct")):
+                    model_type = ModelType.PIX2STRUCT
+                elif any(kw in model_name for kw in ("chartgemma", "paligemma")):
+                    model_type = ModelType.PALIGEMMA
+                elif "paligemma" in arch_str:
+                    model_type = ModelType.PALIGEMMA
+                elif "pix2struct" in arch_str:
+                    model_type = ModelType.PIX2STRUCT
                 else:
                     # Skip unknown models
                     continue

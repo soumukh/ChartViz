@@ -34,7 +34,7 @@ from components.input_section import create_input_section, register_input_callba
 from components.results_section import create_results_section, create_model_info_section, register_results_callbacks
 from components.analysis_results import create_analysis_modal, register_callbacks as register_analysis_callbacks
 from popup.attention_analysis_popup import AttentionAnalysisPopup
-from popup import HelpPopup
+from popup import HelpPopup, FocusedAnalysisPopup
 from utils.model_scanner import scan_local_models, get_model_details
 from utils.dataset_scanner import scan_local_datasets, get_dataset_details
 
@@ -49,7 +49,8 @@ logger = logging.getLogger(__name__)
 model_manager = ModelManager()
 attention_visualizer = AttentionVisualizer()
 interactive_heatmap = InteractiveHeatmap()
-attention_analysis_popup = AttentionAnalysisPopup()
+attention_analysis_popup = AttentionAnalysisPopup(model_manager=model_manager)
+focused_analysis_popup = FocusedAnalysisPopup()
 help_popup = HelpPopup()
 
 # Initialize Dash app
@@ -177,6 +178,9 @@ app.layout = html.Div([
         attention_analysis_popup.create_popup_modal(),
         attention_analysis_popup.create_settings_tooltip(),
         
+        # Focused Analysis Popups
+        focused_analysis_popup.create_all_focused_modals(),
+        
         # Help Modal (using new help popup component)
         help_popup.create_modal()
         
@@ -211,13 +215,13 @@ def update_model_options(_):
             
             # Add status indicators to the label
             if status["available"]:
-                label = f"✓ {model_name}"
+                label = model_name
             elif status["downloaded"] and not status["implemented"]:
-                label = f"⚠ {model_name} (Not Implemented)"
+                label = f"{model_name} (Not Implemented)"
             elif status["implemented"] and not status["downloaded"]:
-                label = f"○ {model_name} (Not Downloaded)"
+                label = f"{model_name} (Not Downloaded)"
             else:
-                label = f"✗ {model_name} (Unavailable)"
+                label = f"{model_name} (Unavailable)"
             
             model_options.append({
                 "label": label, 
@@ -321,10 +325,10 @@ def update_selected_model_display(model_id):
                         ], className="mb-2"),
                         html.Div([
                             html.Small([
-                                "🚀 Status: Loaded & Ready", html.Br(),
-                                f"⏰ Last used: {info['last_used']}", html.Br(),
-                                f"🔄 Auto-unload in: {info['auto_unload_in']} min", html.Br(),
-                                "💡 Will auto-unload after 10 min of inactivity"
+                                "Status: Loaded & Ready", html.Br(),
+                                f"Last used: {info['last_used']}", html.Br(),
+                                f"Auto-unload in: {info['auto_unload_in']} min", html.Br(),
+                                "Will auto-unload after 10 min of inactivity"
                             ])
                         ])
                     ])
@@ -334,7 +338,7 @@ def update_selected_model_display(model_id):
                             html.I(className="fas fa-check-circle text-success me-2"),
                             html.Strong(f"{model_name}")
                         ], className="mb-2"),
-                        html.Small("🚀 Status: Loaded & Ready")
+                        html.Small("Status: Loaded & Ready")
                     ])
                 
                 # Style for loaded model
@@ -352,7 +356,7 @@ def update_selected_model_display(model_id):
                         html.Strong(f"{model_name}")
                     ], className="mb-2"),
                     html.Small([
-                        "❌ Status: Failed to Load", html.Br(),
+                        "Status: Failed to Load", html.Br(),
                         f"Error: {str(load_error)}"
                     ])
                 ])
@@ -372,7 +376,7 @@ def update_selected_model_display(model_id):
                         html.Strong(f"{model_name}")
                     ], className="mb-2"),
                     html.Small([
-                        "⚠️ Status: Downloaded but Not Implemented", html.Br(),
+                        "Status: Downloaded but Not Implemented", html.Br(),
                         "Please ensure the model class is properly registered."
                     ])
                 ])
@@ -390,7 +394,7 @@ def update_selected_model_display(model_id):
                         html.Strong(f"{model_name}")
                     ], className="mb-2"),
                     html.Small([
-                        "📥 Status: Implemented but Not Downloaded", html.Br(),
+                        "Status: Implemented but Not Downloaded", html.Br(),
                         "Please download the model files first."
                     ])
                 ])
@@ -408,7 +412,7 @@ def update_selected_model_display(model_id):
                         html.Strong(f"{model_name}")
                     ], className="mb-2"),
                     html.Small([
-                        "❌ Status: Not Available", html.Br(),
+                        "Status: Not Available", html.Br(),
                         "Model is neither implemented nor downloaded."
                     ])
                 ])
@@ -528,10 +532,10 @@ def update_model_tooltip_periodic(n_intervals, model_id):
                     ], className="mb-2"),
                     html.Div([
                         html.Small([
-                            "🚀 Status: Loaded & Ready", html.Br(),
-                            f"⏰ Last used: {info['last_used']}", html.Br(),
-                            f"🔄 Auto-unload in: {info['auto_unload_in']} min", html.Br(),
-                            "💡 Will auto-unload after 10 min of inactivity"
+                            "Status: Loaded & Ready", html.Br(),
+                            f"Last used: {info['last_used']}", html.Br(),
+                            f"Auto-unload in: {info['auto_unload_in']} min", html.Br(),
+                            "Will auto-unload after 10 min of inactivity"
                         ])
                     ])
                 ])
@@ -551,6 +555,7 @@ register_input_callbacks(app, model_manager)
 register_results_callbacks(app, model_manager) 
 register_analysis_callbacks(app, model_manager)
 attention_analysis_popup.register_callbacks(app)
+focused_analysis_popup.register_callbacks(app)
 help_popup.register_callbacks(app)
 
 if __name__ == "__main__":

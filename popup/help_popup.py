@@ -419,9 +419,9 @@ class HelpPopup:
     def _get_status_badge(self, downloaded):
         """Get status badge for model/dataset."""
         if downloaded:
-            return dbc.Badge("✓ Downloaded", color="success", className="p-1")
+            return dbc.Badge("Downloaded", color="success", className="p-1")
         else:
-            return dbc.Badge("○ Not Downloaded", color="secondary", className="p-1")
+            return dbc.Badge("Not Downloaded", color="secondary", className="p-1")
 
     def _estimate_model_size(self, model_config):
         """Estimate model size in GB."""

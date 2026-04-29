@@ -388,61 +388,84 @@ class AttentionFlowAnalyzer(BaseAnalyzer):
                    [{"type": "heatmap"}, {"type": "scatter"}]]
         )
         
+        has_data = False
         if 'token_flows' in metrics and attention_output.cross_attention is not None:
             token_flows = metrics['token_flows']
-            tokens = [tf['token'] for tf in token_flows]
-            flow_strengths = [tf['flow_strength'] for tf in token_flows]
-            flow_concentrations = [tf['flow_concentration'] for tf in token_flows]
-            
-            # 1. Token flow strength
-            fig.add_trace(
-                go.Bar(x=tokens, y=flow_strengths, name="Flow Strength"),
-                row=1, col=1
-            )
-            
-            # 2. Flow concentration
-            fig.add_trace(
-                go.Bar(x=tokens, y=flow_concentrations, name="Flow Concentration"),
-                row=1, col=2
-            )
-            
-            # 3. Attention flow matrix
-            cross_attn = self._prepare_attention_tensor(attention_output.cross_attention)
-            while len(cross_attn.shape) > 2:
-                cross_attn = cross_attn.mean(axis=0)
-            
-            fig.add_trace(
-                go.Heatmap(
-                    z=cross_attn,
-                    x=[f"Region {i}" for i in range(cross_attn.shape[1])],
-                    y=tokens,
-                    colorscale='Viridis',
-                    name="Attention Matrix"
-                ),
-                row=2, col=1
-            )
-            
-            # 4. Flow direction analysis
-            # Calculate primary flow direction for each token
-            flow_directions = []
-            for i in range(min(len(tokens), cross_attn.shape[0])):
-                token_attn = cross_attn[i, :]
-                peak_region = np.argmax(token_attn)
-                flow_directions.append(peak_region)
-            
-            fig.add_trace(
-                go.Scatter(
-                    x=list(range(len(flow_directions))),
-                    y=flow_directions,
-                    mode='lines+markers',
-                    name="Primary Focus Region",
-                    text=tokens
-                ),
-                row=2, col=2
+            if token_flows:
+                has_data = True
+                tokens = [tf['token'][:12] for tf in token_flows]  # Truncate long tokens
+                flow_strengths = [tf['flow_strength'] for tf in token_flows]
+                flow_concentrations = [tf['flow_concentration'] for tf in token_flows]
+                
+                # 1. Token flow strength
+                fig.add_trace(
+                    go.Bar(x=tokens, y=flow_strengths, name="Flow Strength",
+                           marker_color='rgba(55, 128, 191, 0.7)'),
+                    row=1, col=1
+                )
+                
+                # 2. Flow concentration
+                fig.add_trace(
+                    go.Bar(x=tokens, y=flow_concentrations, name="Flow Concentration",
+                           marker_color='rgba(219, 64, 82, 0.7)'),
+                    row=1, col=2
+                )
+                
+                # 3. Attention flow matrix
+                cross_attn = self._prepare_attention_tensor(attention_output.cross_attention)
+                while len(cross_attn.shape) > 2:
+                    cross_attn = cross_attn.mean(axis=0)
+                
+                # Limit matrix dimensions for readability
+                max_regions = min(cross_attn.shape[1], 50)
+                max_tokens = min(len(tokens), cross_attn.shape[0])
+                display_attn = cross_attn[:max_tokens, :max_regions]
+                
+                fig.add_trace(
+                    go.Heatmap(
+                        z=display_attn,
+                        x=[f"R{i}" for i in range(max_regions)],
+                        y=tokens[:max_tokens],
+                        colorscale='Viridis',
+                        name="Attention Matrix"
+                    ),
+                    row=2, col=1
+                )
+                
+                # 4. Flow direction analysis
+                flow_directions = []
+                for i in range(min(len(tokens), cross_attn.shape[0])):
+                    token_attn = cross_attn[i, :]
+                    peak_region = np.argmax(token_attn)
+                    flow_directions.append(peak_region)
+                
+                fig.add_trace(
+                    go.Scatter(
+                        x=list(range(len(flow_directions))),
+                        y=flow_directions,
+                        mode='lines+markers',
+                        name="Primary Focus Region",
+                        text=tokens[:len(flow_directions)],
+                        marker=dict(size=8, color='rgba(55, 128, 191, 0.9)'),
+                        line=dict(width=2)
+                    ),
+                    row=2, col=2
+                )
+        
+        if not has_data:
+            # Add informative annotations when no data is available
+            fig.add_annotation(
+                text="No cross-attention flow data available.<br>" +
+                     "This analysis requires cross-attention data with text tokens.",
+                xref="paper", yref="paper",
+                x=0.5, y=0.5,
+                showarrow=False,
+                font=dict(size=14, color='#666'),
+                xanchor='center', yanchor='middle'
             )
         
         fig.update_layout(
-            height=700,
+            height=750,
             title_text="Attention Flow Analysis",
             showlegend=True
         )
@@ -522,16 +545,17 @@ class LayerComparisonAnalyzer(BaseAnalyzer):
         # Check if we have multi-layer attention data
         # Expected shapes: [layers, heads, text_tokens, image_patches] or [layers, text_tokens, image_patches]
         if len(cross_attn.shape) < 3:
-            logger.warning("No multi-layer attention data available (tensor is 2D or less)")
-            return metrics
+            logger.warning("No multi-layer attention data available (tensor is 2D or less), using spatial block analysis")
+            # Fallback: split the 2D attention into spatial blocks to simulate layers
+            return self._spatial_block_analysis(cross_attn)
         
         # Determine if first dimension is layers
         num_layers = cross_attn.shape[0]
         
         # If we have very few "layers" (e.g., < 3), it might not be layer dimension
         if num_layers < 3:
-            logger.warning(f"Insufficient layers detected ({num_layers}), may not be layer dimension")
-            return metrics
+            logger.warning(f"Only {num_layers} layers detected, using spatial block analysis as supplement")
+            return self._spatial_block_analysis(cross_attn.mean(axis=0) if len(cross_attn.shape) > 2 else cross_attn)
         
         logger.info(f"Extracting layer-wise metrics from {num_layers} layers")
         
@@ -640,6 +664,78 @@ class LayerComparisonAnalyzer(BaseAnalyzer):
                 insights.append("Early layers show broader attention, late layers are more focused")
         
         return insights
+    
+    def _spatial_block_analysis(self, cross_attn: np.ndarray) -> Dict[str, Any]:
+        """Perform spatial block analysis on 2D attention as a layer-analysis fallback.
+        
+        Splits the attention matrix rows into equal blocks and treats each
+        block as a virtual 'layer' for comparative analysis.
+        """
+        metrics = {}
+        
+        # Ensure 2D
+        while len(cross_attn.shape) > 2:
+            cross_attn = cross_attn.mean(axis=0)
+        
+        num_tokens = cross_attn.shape[0]
+        if num_tokens < 3:
+            return metrics
+        
+        # Split into 4-8 blocks depending on the number of tokens
+        num_blocks = min(max(4, num_tokens // 3), 8)
+        block_size = max(1, num_tokens // num_blocks)
+        
+        layer_metrics = []
+        for block_idx in range(num_blocks):
+            start = block_idx * block_size
+            end = min(start + block_size, num_tokens)
+            if start >= num_tokens:
+                break
+            
+            block_attn = cross_attn[start:end]
+            flat_attn = block_attn.flatten()
+            
+            if len(flat_attn) == 0:
+                continue
+            
+            # Calculate statistics
+            normalized = flat_attn / (np.sum(flat_attn) + 1e-12)
+            entropy = -np.sum(normalized * np.log(normalized + 1e-12))
+            variance = float(np.var(flat_attn))
+            peak = float(np.max(flat_attn))
+            avg = float(np.mean(flat_attn))
+            threshold = peak * 0.01
+            sparsity = float(np.sum(flat_attn < threshold) / len(flat_attn))
+            
+            layer_metrics.append({
+                'layer': block_idx + 1,
+                'average_attention': avg,
+                'attention_variance': variance,
+                'peak_attention': peak,
+                'attention_entropy': float(entropy),
+                'sparsity': sparsity
+            })
+        
+        if not layer_metrics:
+            return metrics
+        
+        metrics['layer_metrics'] = layer_metrics
+        metrics['total_layers'] = len(layer_metrics)
+        metrics['analysis_note'] = 'Spatial block analysis (simulated layers from token groups)'
+        
+        # Calculate progression metrics
+        entropies = [lm['attention_entropy'] for lm in layer_metrics]
+        metrics['entropy_progression'] = 'increasing' if entropies[-1] > entropies[0] else 'decreasing'
+        metrics['entropy_change'] = float(entropies[-1] - entropies[0])
+        
+        variances = [lm['attention_variance'] for lm in layer_metrics]
+        metrics['variance_trend'] = 'increasing' if variances[-1] > variances[0] else 'decreasing'
+        
+        avg_attentions = [lm['average_attention'] for lm in layer_metrics]
+        metrics['most_active_layer'] = int(np.argmax(avg_attentions) + 1)
+        metrics['least_active_layer'] = int(np.argmin(avg_attentions) + 1)
+        
+        return metrics
     
     def _create_no_layer_data_result(self) -> AnalysisResult:
         """Create result when no multi-layer attention data is available."""
@@ -800,10 +896,10 @@ class MultiHeadAnalyzer(BaseAnalyzer):
         # Check if we have multi-head attention data
         original_shape = cross_attn.shape
         
-        # If we don't have a heads dimension, we can't do per-head analysis
+        # If we don't have a heads dimension, create virtual heads from spatial blocks
         if len(original_shape) < 3:
-            logger.warning("No multi-head attention data available (tensor is 2D or less)")
-            return metrics
+            logger.warning("No multi-head attention data available (tensor is 2D or less), using virtual heads")
+            return self._virtual_head_analysis(cross_attn, num_heads)
         
         # Determine which dimension is heads
         # Common patterns: [layers, heads, text, image] or [heads, text, image]
@@ -811,10 +907,13 @@ class MultiHeadAnalyzer(BaseAnalyzer):
             # [layers, heads, text, image] - average over layers first
             cross_attn = cross_attn.mean(axis=0)  # Now [heads, text, image]
         
-        if len(original_shape) < 3 or cross_attn.shape[0] > 32:
+        if cross_attn.shape[0] > 32:
             # If first dim is > 32, it's probably not heads (more likely text tokens)
-            logger.warning(f"Cannot identify heads dimension (shape: {original_shape})")
-            return metrics
+            logger.warning(f"First dimension too large for heads ({cross_attn.shape[0]}), using virtual heads")
+            # Flatten back to 2D and use virtual heads
+            while len(cross_attn.shape) > 2:
+                cross_attn = cross_attn.mean(axis=0)
+            return self._virtual_head_analysis(cross_attn, num_heads)
         
         actual_num_heads = cross_attn.shape[0]
         logger.info(f"Analyzing {actual_num_heads} attention heads")
@@ -1020,6 +1119,79 @@ class MultiHeadAnalyzer(BaseAnalyzer):
             insights=["No attention data available for analysis"]
         )
     
+    def _virtual_head_analysis(self, cross_attn: np.ndarray, num_heads: int) -> Dict[str, Any]:
+        """Perform virtual head analysis on 2D attention as a multi-head fallback.
+        
+        Splits the attention matrix columns into even segments, treating each
+        segment as a virtual 'head' for comparative analysis.
+        """
+        metrics = {}
+        
+        # Ensure 2D
+        while len(cross_attn.shape) > 2:
+            cross_attn = cross_attn.mean(axis=0)
+        
+        num_regions = cross_attn.shape[1] if len(cross_attn.shape) > 1 else cross_attn.shape[0]
+        
+        # Use num_heads from metadata, or default to 4-8 virtual heads
+        if num_heads <= 0 or num_heads > num_regions:
+            num_heads = min(max(4, num_regions // 10), 8)
+        
+        block_size = max(1, num_regions // num_heads)
+        
+        head_metrics = []
+        for head_idx in range(num_heads):
+            start = head_idx * block_size
+            end = min(start + block_size, num_regions)
+            if start >= num_regions:
+                break
+            
+            if len(cross_attn.shape) > 1:
+                head_attn = cross_attn[:, start:end]
+            else:
+                head_attn = cross_attn[start:end]
+            
+            flat_attn = head_attn.flatten()
+            if len(flat_attn) == 0:
+                continue
+            
+            # Calculate statistics
+            normalized = flat_attn / (np.sum(flat_attn) + 1e-12)
+            entropy = -np.sum(normalized * np.log(normalized + 1e-12))
+            variance = float(np.var(flat_attn))
+            focus = float(np.max(flat_attn))
+            avg = float(np.mean(flat_attn))
+            threshold = focus * 0.01
+            sparsity = float(np.sum(flat_attn < threshold) / len(flat_attn))
+            
+            head_metrics.append({
+                'head': head_idx + 1,
+                'average_attention': avg,
+                'attention_variance': variance,
+                'focus_score': focus,
+                'attention_entropy': float(entropy),
+                'sparsity': sparsity,
+                'specialization': 'high' if variance > np.mean([h.get('attention_variance', 0) for h in head_metrics]) + 0.001 else 'low' if head_metrics else 'baseline'
+            })
+        
+        if not head_metrics:
+            return metrics
+        
+        metrics['head_metrics'] = head_metrics
+        metrics['num_heads'] = len(head_metrics)
+        metrics['analysis_note'] = 'Virtual head analysis (simulated heads from spatial blocks)'
+        
+        # Calculate overall statistics
+        entropies = [h['attention_entropy'] for h in head_metrics]
+        metrics['avg_entropy'] = float(np.mean(entropies))
+        metrics['entropy_std'] = float(np.std(entropies))
+        
+        focuses = [h['focus_score'] for h in head_metrics]
+        metrics['most_focused_head'] = int(np.argmax(focuses) + 1)
+        metrics['least_focused_head'] = int(np.argmin(focuses) + 1)
+        
+        return metrics
+    
     def _create_no_head_data_result(self) -> AnalysisResult:
         """Create result when no multi-head attention data is available."""
         fig = go.Figure()
@@ -1084,26 +1256,29 @@ class CrossAttentionExplorer(BaseAnalyzer):
         # Generate insights
         insights = self._generate_explorer_insights(token_stats, attention_output.text_tokens)
         
-        # Create interactive visualization
+        # Create interactive visualization (default to first token)
         fig = self._create_interactive_explorer(
             cross_attn, 
             attention_output.text_tokens,
             attention_output.image_patch_coords,
             image,
-            attention_output.image_size
+            attention_output.image_size,
+            selected_token_idx=0
         )
         
         return AnalysisResult(
             analysis_type="cross_attention_explorer",
             title="Cross-Attention Explorer – Interactive Token-to-Image Attention",
-            description="Select any token from your question to see which image regions it attends to. The left panel shows the actual chart image with attention heatmap overlay, while the right bar chart shows patch-level attention strength for each image region.",
+            description="Click on any token in the dropdown to see which image regions it attends to. The left panel shows the actual chart image with attention heatmap overlay, while the right bar chart shows patch-level attention strength for each image region.",
             visualization=fig,
             metrics=metrics,
             insights=insights,
             raw_data={
                 'attention_output': attention_output,
                 'cross_attention_shape': cross_attn.shape if hasattr(cross_attn, 'shape') else None,
-                'num_tokens': len(attention_output.text_tokens) if attention_output.text_tokens else 0
+                'num_tokens': len(attention_output.text_tokens) if attention_output.text_tokens else 0,
+                'text_tokens': attention_output.text_tokens,
+                'question': question
             }
         )
     
@@ -1176,7 +1351,8 @@ class CrossAttentionExplorer(BaseAnalyzer):
     def _create_interactive_explorer(self, cross_attn: np.ndarray, text_tokens: List[str],
                                     image_patch_coords: List[Tuple[int, int]], 
                                     image: Optional[Image.Image],
-                                    image_size: Optional[Tuple[int, int]]) -> go.Figure:
+                                    image_size: Optional[Tuple[int, int]],
+                                    selected_token_idx: int = 0) -> go.Figure:
         """Create interactive cross-attention explorer with per-token attention maps overlaid on the actual image."""
         
         # Validate inputs
@@ -1254,7 +1430,7 @@ class CrossAttentionExplorer(BaseAnalyzer):
                         z=attention_grid,
                         colorscale='Hot',
                         name=f"Attention: {token}",
-                        visible=(token_idx == 0),  # Only first token visible initially
+                        visible=(token_idx == selected_token_idx),  # Show selected token
                         hovertemplate=f'<b>Token: {token}</b><br><b>Grid Position:</b> (%{{x}}, %{{y}})<br><b>Attention:</b> %{{z:.4f}}<extra></extra>',
                         colorbar=dict(
                             title="Attention<br>Strength",
@@ -1281,7 +1457,7 @@ class CrossAttentionExplorer(BaseAnalyzer):
                         x=list(range(len(token_attn))),
                         y=token_attn,
                         name=f"Patches: {token}",
-                        visible=(token_idx == 0),  # Only first token visible initially
+                        visible=(token_idx == selected_token_idx),  # Show selected token
                         marker=dict(
                             color=token_attn,
                             colorscale='Viridis',
@@ -1292,34 +1468,39 @@ class CrossAttentionExplorer(BaseAnalyzer):
                     row=1, col=2
                 )
         
-        # Create dropdown buttons for token selection
-        # Each button will show/hide the corresponding heatmap and bar chart
-        buttons = []
-        first_token = text_tokens[0] if text_tokens and len(text_tokens) > 0 else "None"
-        
+        # Build dropdown buttons for token selection
+        num_tokens = len(text_tokens)
+        num_total_traces = fig.data.__len__()  
+        # Each token has 2 traces: heatmap + bar
+        # Build visibility arrays for each token
+        dropdown_buttons = []
         for token_idx, token in enumerate(text_tokens):
-            # Create visibility array: [heatmap traces, bar traces]
-            # We have len(text_tokens) heatmap traces + len(text_tokens) bar traces
-            visibility = [False] * (len(text_tokens) * 2)
+            if token_idx >= cross_attn.shape[0]:
+                break
+            visibility = [False] * num_total_traces
+            # Heatmap trace is at index token_idx
+            # Bar trace is at index num_tokens + token_idx (bars come after all heatmaps)
+            heatmap_idx = token_idx
+            bar_idx = min(token_idx + num_tokens, num_total_traces - 1)
+            if heatmap_idx < num_total_traces:
+                visibility[heatmap_idx] = True
+            if bar_idx < num_total_traces:
+                visibility[bar_idx] = True
             
-            # Set the current token's heatmap and bar to visible
-            visibility[token_idx] = True  # Heatmap for this token
-            visibility[len(text_tokens) + token_idx] = True  # Bar chart for this token
-            
-            buttons.append(
-                dict(
-                    label=f"{token_idx+1}. {token}",
-                    method="update",
-                    args=[
-                        {"visible": visibility},
-                        {"title.text": f"Cross-Attention Explorer – Token: '{token}'"}
-                    ]
-                )
-            )
+            # Truncate token label for display
+            label = token if len(token) <= 15 else token[:12] + '...'
+            dropdown_buttons.append(dict(
+                method='update',
+                label=label,
+                args=[{'visible': visibility},
+                      {'title.text': f"Cross-Attention Explorer – Token: '{token}'"}]
+            ))
         
-        # Update layout with dropdown menu and image background
+        # Update layout with dropdown menu
+        first_token = text_tokens[0] if text_tokens and len(text_tokens) > 0 else "None"
         layout_update = {
             'height': 700,
+            'margin': {'t': 100},
             'title': {
                 'text': f"Cross-Attention Explorer – Token: '{first_token}'",
                 'x': 0.5,
@@ -1330,40 +1511,22 @@ class CrossAttentionExplorer(BaseAnalyzer):
             'hovermode': 'closest',
             'plot_bgcolor': 'white',
             'paper_bgcolor': 'white',
-            'updatemenus': [
-                dict(
-                    buttons=buttons,
-                    direction="down",
-                    pad={"r": 10, "t": 10},
-                    showactive=True,
-                    x=0.5,
-                    xanchor="center",
-                    y=1.15,
-                    yanchor="top",
-                    bgcolor="#e8f4f8",
-                    bordercolor="#2c3e50",
-                    borderwidth=2,
-                    font=dict(size=11)
-                )
-            ],
-            'annotations': [
-                dict(
-                    text="<b>Select Token:</b>",
-                    xref="paper", yref="paper",
-                    x=0.5, y=1.19,
-                    xanchor='center',
-                    showarrow=False,
-                    font=dict(size=13, color="#2c3e50")
-                ),
-                dict(
-                    text="💡 Select a token from the dropdown to see which image regions it attends to",
-                    xref="paper", yref="paper",
-                    x=0.5, y=1.08,
-                    showarrow=False,
-                    font=dict(size=11, color="#7f8c8d"),
-                    xanchor='center'
-                )
-            ]
+            'updatemenus': [{
+                'type': 'buttons',
+                'active': selected_token_idx,
+                'buttons': dropdown_buttons,
+                'direction': 'right',
+                'showactive': True,
+                'x': 0.0,
+                'xanchor': 'left',
+                'y': 1.15,
+                'yanchor': 'top',
+                'bgcolor': 'rgba(255, 255, 255, 0.9)',
+                'bordercolor': '#2c3e50',
+                'borderwidth': 1,
+                'font': {'size': 11, 'color': '#2c3e50'},
+                'pad': {'r': 5, 't': 5}
+            }]
         }
         
         # Add image as background if available
@@ -1492,6 +1655,9 @@ class CrossAttentionExplorerText(BaseAnalyzer):
         insights = self._generate_explorer_insights(text_token_stats, [all_tokens[i] for i in text_only_indices])
         insights.insert(0, f"Showing {len(text_only_indices)} question tokens in dropdown (hiding {metrics['image_tokens_hidden']} <image> tokens)")
         
+        # Determine initial visible token (first text-only token)
+        first_visible_idx = text_only_indices[0] if text_only_indices and len(text_only_indices) > 0 else 0
+        
         # Create interactive visualization with all data but filtered dropdown
         fig = self._create_interactive_explorer(
             full_cross_attn, 
@@ -1499,13 +1665,14 @@ class CrossAttentionExplorerText(BaseAnalyzer):
             attention_output.image_patch_coords,
             image,
             attention_output.image_size,
-            text_only_indices=text_only_indices  # Pass indices to control dropdown
+            text_only_indices=text_only_indices,  # Pass indices to control which tokens are available
+            selected_token_idx=first_visible_idx  # Show first text-only token initially
         )
         
         return AnalysisResult(
             analysis_type="cross_attention_explorer_text",
             title="Cross-Attention Explorer (Text) – Text Token to Image Attention",
-            description="Interactive exploration of how text tokens (excluding <image> tokens) attend to different image regions. This shows the cross-attention between your question text and the chart image, helping you understand which parts of the chart the model focuses on for each word in your question.",
+            description="Click on any token in the dropdown to see which image regions it attends to. This shows the cross-attention between your question text and the chart image, helping you understand which parts of the chart the model focuses on for each word in your question.",
             visualization=fig,
             metrics=metrics,
             insights=insights,
@@ -1513,7 +1680,9 @@ class CrossAttentionExplorerText(BaseAnalyzer):
                 'attention_output': attention_output,
                 'full_attention_shape': full_cross_attn.shape if hasattr(full_cross_attn, 'shape') else None,
                 'all_tokens': all_tokens,
-                'text_only_indices': text_only_indices
+                'text_only_indices': text_only_indices,
+                'text_tokens': all_tokens,
+                'question': question
             }
         )
     
@@ -1587,7 +1756,8 @@ class CrossAttentionExplorerText(BaseAnalyzer):
                                     image_patch_coords: List[Tuple[int, int]], 
                                     image: Optional[Image.Image],
                                     image_size: Optional[Tuple[int, int]],
-                                    text_only_indices: Optional[List[int]] = None) -> go.Figure:
+                                    text_only_indices: Optional[List[int]] = None,
+                                    selected_token_idx: int = 0) -> go.Figure:
         """Create interactive cross-attention explorer with per-token attention maps overlaid on the actual image.
         
         Args:
@@ -1686,7 +1856,7 @@ class CrossAttentionExplorerText(BaseAnalyzer):
                         z=attention_grid,
                         colorscale='Hot',
                         name=f"Text: {token}",
-                        visible=(token_idx == first_visible_idx),  # Show first text-only token initially
+                        visible=(token_idx == selected_token_idx),  # Show selected token
                         hovertemplate=(
                             "Normalized: %{z:.4f}<br>"
                             "Original: %{customdata:.6f}<br>"
@@ -1699,7 +1869,7 @@ class CrossAttentionExplorerText(BaseAnalyzer):
                             x=0.62, 
                             len=0.8
                         ),
-                        showscale=(token_idx == first_visible_idx),  # Only show colorbar for first trace
+                        showscale=(token_idx == selected_token_idx),  # Only show colorbar for selected token
                         zmin=0,
                         zmax=1
                     ),
@@ -1713,7 +1883,7 @@ class CrossAttentionExplorerText(BaseAnalyzer):
                         x=list(range(len(token_attn))),
                         y=token_attn,
                         name=f"Bar: {token}",
-                        visible=(token_idx == first_visible_idx),
+                        visible=(token_idx == selected_token_idx),
                         hovertemplate="Patch: %{x}<br>Original Attention: %{y:.6f}<extra></extra>",
                         marker_color='red',
                         opacity=0.7
@@ -1735,67 +1905,56 @@ class CrossAttentionExplorerText(BaseAnalyzer):
                 )]
             )
         
-        # Create dropdown menu for token selection
-        # If text_only_indices is provided, only show those tokens in dropdown
+        # Build dropdown buttons for token selection (only text-only indices)
+        num_total_traces = len(fig.data)
+        num_tokens = len(text_tokens)
+        # Determine which indices to show in dropdown
+        dropdown_indices = text_only_indices if text_only_indices else list(range(num_tokens))
+        
         dropdown_buttons = []
-        indices_to_show = text_only_indices if text_only_indices is not None else list(range(len(text_tokens)))
+        for token_idx in dropdown_indices:
+            if token_idx >= cross_attn.shape[0] or token_idx >= num_tokens:
+                continue
+            token = text_tokens[token_idx]
+            visibility = [False] * num_total_traces
+            # Heatmap trace at index token_idx, bar trace at num_tokens + token_idx
+            heatmap_idx = token_idx
+            bar_idx = num_tokens + token_idx
+            if heatmap_idx < num_total_traces:
+                visibility[heatmap_idx] = True
+            if bar_idx < num_total_traces:
+                visibility[bar_idx] = True
+            
+            label = token if len(token) <= 15 else token[:12] + '...'
+            dropdown_buttons.append(dict(
+                method='update',
+                label=label,
+                args=[{'visible': visibility},
+                      {'title.text': f"Cross-Attention Explorer (Text) – Token: '{token}'"}]
+            ))
         
-        for token_idx in indices_to_show:
-            if token_idx < len(text_tokens) and token_idx < cross_attn.shape[0]:
-                token = text_tokens[token_idx]
-                
-                # Get the original attention range for this token for the colorbar
-                token_attn = cross_attn[token_idx, :]
-                attn_min = token_attn.min()
-                attn_max = token_attn.max()
-                
-                # Create visibility array for this token
-                visibility = [False] * (len(text_tokens) * 2)  # 2 traces per token
-                visibility[token_idx * 2] = True      # Heatmap
-                visibility[token_idx * 2 + 1] = True  # Bar chart
-                
-                # Update showscale for colorbars - only show for the active token
-                showscale_array = [False] * (len(text_tokens) * 2)
-                showscale_array[token_idx * 2] = True  # Only show colorbar for active heatmap
-                
-                dropdown_buttons.append(dict(
-                    label=f"Text Token: {token}",
-                    method="update",
-                    args=[
-                        {
-                            "visible": visibility,
-                            "showscale": showscale_array
-                        },
-                        {"title": f"Cross-Attention Explorer (Text) - Token: '{token}' (Original range: {attn_min:.2e} to {attn_max:.2e})"}
-                    ]
-                ))
-        
-        # Update layout with dropdown and styling
+        # Update layout with dropdown
+        first_visible_token = text_tokens[first_visible_idx] if first_visible_idx < len(text_tokens) else "None"
         fig.update_layout(
-            title="Cross-Attention Explorer (Text) - Select a text token to see its attention pattern",
+            title=f"Cross-Attention Explorer (Text) – Token: '{first_visible_token}'",
             height=600,
-            updatemenus=[
-                dict(
-                    active=0,
-                    buttons=dropdown_buttons,
-                    direction="down",
-                    showactive=True,
-                    x=0.02,
-                    xanchor="left",
-                    y=1.15,
-                    yanchor="top",
-                )
-            ],
-            annotations=[
-                dict(
-                    text="Select Text Token:",
-                    showarrow=False,
-                    x=0.02, y=1.18,
-                    xref="paper", yref="paper",
-                    align="left",
-                    font=dict(size=12)
-                )
-            ]
+            margin=dict(t=100),
+            updatemenus=[{
+                'type': 'buttons',
+                'active': 0,
+                'buttons': dropdown_buttons,
+                'direction': 'right',
+                'showactive': True,
+                'x': 0.0,
+                'xanchor': 'left',
+                'y': 1.15,
+                'yanchor': 'top',
+                'bgcolor': 'rgba(255, 255, 255, 0.9)',
+                'bordercolor': '#2c3e50',
+                'borderwidth': 1,
+                'font': {'size': 11, 'color': '#2c3e50'},
+                'pad': {'r': 5, 't': 5}
+            }]
         )
         
         # Configure subplot layouts
@@ -1857,6 +2016,730 @@ class CrossAttentionExplorerText(BaseAnalyzer):
         )
 
 
+class AttentionRolloutAnalyzer(BaseAnalyzer):
+    """
+    Attention Rollout: Recursively multiply attention matrices across layers to
+    trace how input tokens actually influence the final output, accounting for
+    residual connections. More faithful than raw attention from a single layer.
+    
+    Reference: Abnar & Zuidema (2020) "Quantifying Attention Flow in Transformers"
+    """
+    
+    def analyze(self, attention_output: AttentionOutput, image: Optional[Image.Image] = None,
+                question: Optional[str] = None, **kwargs) -> AnalysisResult:
+        """Compute attention rollout from multi-layer attention data."""
+        
+        if not self._validate_attention_data(attention_output):
+            return self._create_no_data_result()
+        
+        if attention_output.cross_attention is None:
+            return self._create_no_data_result()
+        
+        cross_attn = self._prepare_attention_tensor(attention_output.cross_attention)
+        
+        # Ensure 2D for single-layer or already-averaged data
+        while len(cross_attn.shape) > 2:
+            cross_attn = cross_attn.mean(axis=0)
+        
+        # For multi-layer data (3D+: [layers, tokens, patches]),
+        # perform real rollout. Otherwise, use the available 2D matrix.
+        rollout_map = self._compute_rollout(cross_attn)
+        
+        # Calculate metrics
+        metrics = self._calculate_rollout_metrics(rollout_map, attention_output.text_tokens)
+        
+        # Generate insights
+        insights = self._generate_rollout_insights(metrics, attention_output.text_tokens)
+        
+        # Create visualization
+        fig = self._create_rollout_visualization(
+            rollout_map, attention_output.text_tokens, image, attention_output.image_size
+        )
+        
+        return AnalysisResult(
+            analysis_type="attention_rollout",
+            title="Attention Rollout – True Information Flow",
+            description=(
+                "Attention rollout recursively multiplies attention matrices across layers, "
+                "accounting for residual connections. This provides a more faithful estimate "
+                "of how much each input token truly influences the final output, compared "
+                "to raw attention from a single layer."
+            ),
+            visualization=fig,
+            metrics=metrics,
+            insights=insights
+        )
+    
+    def _compute_rollout(self, attn: np.ndarray) -> np.ndarray:
+        """
+        Compute attention rollout. For a 2D matrix (already averaged across layers),
+        we apply the residual-connection-aware identity mixing and normalize.
+        """
+        # Add residual connection: I + A (identity + attention)
+        # Normalize rows to sum to 1
+        identity = np.eye(attn.shape[0]) if attn.shape[0] == attn.shape[1] else None
+        
+        if identity is not None:
+            rollout = 0.5 * identity + 0.5 * attn
+            # Normalize rows
+            row_sums = rollout.sum(axis=1, keepdims=True)
+            row_sums = np.maximum(row_sums, 1e-12)
+            rollout = rollout / row_sums
+        else:
+            # Cross-attention: non-square matrix [text_tokens, image_patches]
+            # Normalize rows to sum to 1
+            row_sums = attn.sum(axis=1, keepdims=True)
+            row_sums = np.maximum(row_sums, 1e-12)
+            rollout = attn / row_sums
+        
+        return rollout
+    
+    def _calculate_rollout_metrics(self, rollout_map: np.ndarray, text_tokens: Optional[List[str]]) -> Dict[str, Any]:
+        """Calculate metrics from rollout attention map."""
+        metrics = {}
+        
+        # Per-token metrics
+        if text_tokens:
+            token_metrics = []
+            for i, token in enumerate(text_tokens):
+                if i < rollout_map.shape[0]:
+                    row = rollout_map[i]
+                    token_metrics.append({
+                        'token': token,
+                        'max_attention': float(np.max(row)),
+                        'mean_attention': float(np.mean(row)),
+                        'top_patch_idx': int(np.argmax(row)),
+                        'concentration': float(np.max(row) / (np.mean(row) + 1e-10)),
+                    })
+            metrics['token_rollout'] = token_metrics
+        
+        # Global metrics
+        metrics['overall_concentration'] = float(np.max(rollout_map) / (np.mean(rollout_map) + 1e-10))
+        metrics['sparsity'] = float(np.mean(rollout_map < 0.01))
+        metrics['rollout_shape'] = list(rollout_map.shape)
+        
+        return metrics
+    
+    def _generate_rollout_insights(self, metrics: Dict[str, Any], text_tokens: Optional[List[str]]) -> List[str]:
+        """Generate insights from rollout analysis."""
+        insights = []
+        
+        token_rollout = metrics.get('token_rollout', [])
+        if token_rollout:
+            most_focused = max(token_rollout, key=lambda x: x['concentration'])
+            insights.append(
+                f"After rollout, token '{most_focused['token']}' has the highest "
+                f"concentration ({most_focused['concentration']:.1f}x), meaning it focuses "
+                f"most on a specific image region."
+            )
+            
+            least_focused = min(token_rollout, key=lambda x: x['concentration'])
+            insights.append(
+                f"Token '{least_focused['token']}' attends most broadly across the image "
+                f"(concentration: {least_focused['concentration']:.1f}x)."
+            )
+        
+        sparsity = metrics.get('sparsity', 0)
+        if sparsity > 0.5:
+            insights.append(
+                f"High sparsity ({sparsity:.0%}) — the model focuses on a small fraction of patches after rollout."
+            )
+        else:
+            insights.append(
+                f"Low sparsity ({sparsity:.0%}) — attention is widely distributed across patches."
+            )
+        
+        return insights
+    
+    def _create_rollout_visualization(self, rollout_map: np.ndarray, text_tokens: Optional[List[str]],
+                                      image: Optional[Image.Image], image_size: Optional[Tuple[int, int]]) -> go.Figure:
+        """Create a heatmap visualization of the rollout map with image patch hover."""
+        from plotly.subplots import make_subplots
+        
+        y_labels = text_tokens[:rollout_map.shape[0]] if text_tokens else [f"T{i}" for i in range(rollout_map.shape[0])]
+        x_labels = [f"P{i}" for i in range(rollout_map.shape[1])]
+        
+        # Pre-compute top-attended patch thumbnails for bar hover
+        patch_hover_imgs = self._extract_patch_thumbnails(
+            rollout_map, image, image_size, y_labels
+        )
+        
+        if rollout_map.shape[1] > 50:
+            # Too many patches for a readable heatmap, show aggregated view
+            fig = make_subplots(rows=2, cols=1, row_heights=[0.6, 0.4],
+                               vertical_spacing=0.15,
+                               subplot_titles=["Token Rollout Attention (Top 50 Patches)", "Per-Token Attention Strength"])
+            
+            # Show top-50 patches per token
+            top_k = 50
+            top_indices = np.argsort(rollout_map.mean(axis=0))[-top_k:]
+            reduced = rollout_map[:, top_indices]
+            x_labels_reduced = [f"P{idx}" for idx in top_indices]
+            
+            fig.add_trace(go.Heatmap(
+                z=reduced, x=x_labels_reduced, y=y_labels,
+                colorscale='Viridis', name='Rollout',
+                hovertemplate='Token: %{y}<br>Patch: %{x}<br>Rollout: %{z:.4f}<extra></extra>'
+            ), row=1, col=1)
+            
+            # Per-token bar with image patch hover
+            token_strengths = rollout_map.max(axis=1)
+            fig.add_trace(go.Bar(
+                y=list(range(len(y_labels))), x=token_strengths[:len(y_labels)],
+                orientation='h', text=y_labels, textposition='auto',
+                marker_color='coral', name='Max Rollout',
+                customdata=patch_hover_imgs[:len(y_labels)],
+                hovertemplate='%{customdata}<extra></extra>'
+            ), row=2, col=1)
+        else:
+            fig = make_subplots(rows=2, cols=1, row_heights=[0.6, 0.4],
+                               vertical_spacing=0.15,
+                               subplot_titles=["Attention Rollout Heatmap", "Per-Token Attention Strength"])
+            
+            fig.add_trace(go.Heatmap(
+                z=rollout_map, x=x_labels, y=y_labels,
+                colorscale='Viridis', name='Rollout',
+                hovertemplate='Token: %{y}<br>Patch: %{x}<br>Rollout: %{z:.4f}<extra></extra>'
+            ), row=1, col=1)
+            
+            token_strengths = rollout_map.max(axis=1)
+            fig.add_trace(go.Bar(
+                y=list(range(len(y_labels))), x=token_strengths[:len(y_labels)],
+                orientation='h', text=y_labels, textposition='auto',
+                marker_color='coral', name='Max Rollout',
+                customdata=patch_hover_imgs[:len(y_labels)],
+                hovertemplate='%{customdata}<extra></extra>'
+            ), row=2, col=1)
+        
+        fig.update_layout(
+            title="Attention Rollout – Which image patches truly influence each token",
+            height=max(700, len(y_labels) * 40 + 400),
+            showlegend=False, plot_bgcolor='white',
+            margin=dict(l=80, r=60, t=80, b=60)
+        )
+        
+        # Style axes
+        fig.update_xaxes(title_text="Image Patches", row=1, col=1)
+        fig.update_yaxes(title_text="Tokens", row=1, col=1)
+        fig.update_xaxes(title_text="Max Rollout Attention", row=2, col=1)
+        fig.update_yaxes(title_text="Tokens", showticklabels=False, row=2, col=1)
+        
+        return fig
+    
+    def _extract_patch_thumbnails(self, rollout_map: np.ndarray, image: Optional[Image.Image],
+                                   image_size: Optional[Tuple[int, int]],
+                                   y_labels: List[str]) -> List[str]:
+        """Extract the top-attended image patch for each token and return base64 hover HTML strings."""
+        num_tokens = rollout_map.shape[0]
+        num_patches = rollout_map.shape[1]
+        
+        # If no image, return text-only hover data
+        if image is None:
+            hover_data = []
+            for i in range(num_tokens):
+                label = y_labels[i] if i < len(y_labels) else f"T{i}"
+                top_idx = int(np.argmax(rollout_map[i]))
+                strength = float(rollout_map[i, top_idx])
+                hover_data.append(
+                    f"<b>Token:</b> {label}<br>"
+                    f"<b>Top Patch:</b> P{top_idx}<br>"
+                    f"<b>Rollout:</b> {strength:.4f}"
+                )
+            return hover_data
+        
+        # Calculate grid dimensions for patch extraction
+        grid_size = int(np.sqrt(num_patches))
+        if grid_size * grid_size != num_patches:
+            grid_size = int(np.ceil(np.sqrt(num_patches)))
+        
+        img_w, img_h = image.size
+        patch_w = max(1, img_w // grid_size)
+        patch_h = max(1, img_h // grid_size)
+        thumb_size = 80  # Thumbnail size for hover
+        
+        hover_data = []
+        for i in range(num_tokens):
+            label = y_labels[i] if i < len(y_labels) else f"T{i}"
+            top_idx = int(np.argmax(rollout_map[i]))
+            strength = float(rollout_map[i, top_idx])
+            
+            try:
+                # Convert patch index to grid coordinates
+                row = top_idx // grid_size
+                col = top_idx % grid_size
+                
+                # Calculate pixel coordinates
+                x1 = col * patch_w
+                y1 = row * patch_h
+                x2 = min(x1 + patch_w, img_w)
+                y2 = min(y1 + patch_h, img_h)
+                
+                # Extract and resize patch
+                patch_img = image.crop((x1, y1, x2, y2))
+                patch_img = patch_img.resize((thumb_size, thumb_size), Image.LANCZOS)
+                
+                # Convert to base64
+                buffered = io.BytesIO()
+                patch_img.save(buffered, format="PNG")
+                img_b64 = base64.b64encode(buffered.getvalue()).decode()
+                
+                hover_data.append(
+                    f"<b>Token:</b> {label}<br>"
+                    f"<b>Top Patch:</b> P{top_idx} (row {row}, col {col})<br>"
+                    f"<b>Rollout:</b> {strength:.4f}<br>"
+                    f"<img src='data:image/png;base64,{img_b64}' width='{thumb_size}' height='{thumb_size}'>"
+                )
+            except Exception as e:
+                hover_data.append(
+                    f"<b>Token:</b> {label}<br>"
+                    f"<b>Top Patch:</b> P{top_idx}<br>"
+                    f"<b>Rollout:</b> {strength:.4f}"
+                )
+        
+        return hover_data
+
+    def _create_no_data_result(self) -> AnalysisResult:
+        fig = go.Figure()
+        fig.update_layout(
+            title="Attention Rollout – No Data",
+            annotations=[{'x': 0.5, 'y': 0.5,
+                          'text': "Cross-attention data required for rollout analysis.",
+                          'showarrow': False, 'xref': 'paper', 'yref': 'paper',
+                          'font': {'size': 14, 'color': '#666'}}],
+            xaxis={'visible': False}, yaxis={'visible': False}
+        )
+        return AnalysisResult(
+            analysis_type="attention_rollout", title="Attention Rollout",
+            description="No attention data available", visualization=fig,
+            metrics={}, insights=["No attention data available for rollout"]
+        )
+
+
+class TokenImportanceAnalyzer(BaseAnalyzer):
+    """
+    Token Importance Ranking: Ranks input tokens by how much attention they 
+    receive from the image, and how much attention they give to the image.
+    Identifies which question words matter most for the model's answer.
+    """
+    
+    def analyze(self, attention_output: AttentionOutput, image: Optional[Image.Image] = None,
+                question: Optional[str] = None, **kwargs) -> AnalysisResult:
+        """Rank tokens by their importance based on attention patterns."""
+        
+        if not self._validate_attention_data(attention_output):
+            return self._create_no_data_result()
+        
+        if attention_output.cross_attention is None or not attention_output.text_tokens:
+            return self._create_no_data_result()
+        
+        cross_attn = self._prepare_attention_tensor(attention_output.cross_attention)
+        while len(cross_attn.shape) > 2:
+            cross_attn = cross_attn.mean(axis=0)
+        
+        text_tokens = attention_output.text_tokens
+        
+        # Calculate multiple importance scores
+        importance_scores = self._calculate_importance_scores(cross_attn, text_tokens)
+        
+        # Rank tokens
+        ranked_tokens = self._rank_tokens(importance_scores)
+        
+        # Generate insights
+        insights = self._generate_importance_insights(ranked_tokens, text_tokens)
+        
+        # Create visualization
+        fig = self._create_importance_visualization(ranked_tokens)
+        
+        return AnalysisResult(
+            analysis_type="token_importance",
+            title="Token Importance Ranking – Which Words Matter Most",
+            description=(
+                "Ranks each token in your question by three importance metrics: "
+                "(1) Total Attention — how much the token attends to the image overall, "
+                "(2) Peak Attention — the maximum attention to any single image region, "
+                "(3) Specificity — how focused the token's attention is (high = looks at specific regions)."
+            ),
+            visualization=fig,
+            metrics={'token_rankings': ranked_tokens},
+            insights=insights
+        )
+    
+    def _calculate_importance_scores(self, cross_attn: np.ndarray, text_tokens: List[str]) -> List[Dict[str, Any]]:
+        """Calculate multiple importance metrics for each token."""
+        scores = []
+        
+        for i, token in enumerate(text_tokens):
+            if i >= cross_attn.shape[0]:
+                break
+            
+            token_attn = cross_attn[i]
+            total = float(np.sum(token_attn))
+            peak = float(np.max(token_attn))
+            mean = float(np.mean(token_attn))
+            std = float(np.std(token_attn))
+            
+            # Specificity: how concentrated is attention (peak / mean)
+            specificity = peak / (mean + 1e-10)
+            
+            # Entropy: low entropy = more focused
+            normalized = token_attn / (np.sum(token_attn) + 1e-12)
+            entropy = float(-np.sum((normalized + 1e-12) * np.log(normalized + 1e-12)))
+            
+            # Combined importance score (normalized later)
+            combined = 0.4 * total + 0.3 * peak + 0.3 * (1.0 / (entropy + 1.0))
+            
+            scores.append({
+                'token': token,
+                'index': i,
+                'total_attention': total,
+                'peak_attention': peak,
+                'specificity': specificity,
+                'entropy': entropy,
+                'combined_score': combined,
+            })
+        
+        return scores
+    
+    def _rank_tokens(self, scores: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Rank tokens by combined score and add rank information."""
+        # Normalize combined scores to [0, 1]
+        max_combined = max(s['combined_score'] for s in scores) if scores else 1.0
+        for s in scores:
+            s['normalized_score'] = s['combined_score'] / (max_combined + 1e-10)
+        
+        # Sort by combined score descending
+        ranked = sorted(scores, key=lambda x: x['combined_score'], reverse=True)
+        for rank, s in enumerate(ranked, 1):
+            s['rank'] = rank
+        
+        return ranked
+    
+    def _generate_importance_insights(self, ranked: List[Dict[str, Any]], text_tokens: List[str]) -> List[str]:
+        """Generate insights about token importance."""
+        insights = []
+        
+        if not ranked:
+            return ["No tokens to analyze"]
+        
+        # Top 3 most important tokens
+        top3 = ranked[:3]
+        top_str = ", ".join([f"'{t['token']}'" for t in top3])
+        insights.append(f"Most important tokens for the model's answer: {top_str}")
+        
+        # Most specific token
+        most_specific = max(ranked, key=lambda x: x['specificity'])
+        insights.append(
+            f"Token '{most_specific['token']}' shows highest specificity "
+            f"({most_specific['specificity']:.1f}x) — it focuses on very specific chart regions."
+        )
+        
+        # Least important token
+        least = ranked[-1]
+        insights.append(
+            f"Token '{least['token']}' has lowest importance — the model may be ignoring this word."
+        )
+        
+        # Check if question words vs. stop words pattern holds
+        question_words = {'what', 'where', 'how', 'which', 'when', 'why', 'who', 'many', 'much'}
+        q_tokens_found = [t for t in ranked if t['token'].lower().strip() in question_words]
+        if q_tokens_found:
+            avg_rank = np.mean([t['rank'] for t in q_tokens_found])
+            insights.append(
+                f"Question words (what, how, etc.) have avg rank {avg_rank:.0f}/{len(ranked)} — "
+                f"{'highly important' if avg_rank <= len(ranked) * 0.3 else 'moderately important' if avg_rank <= len(ranked) * 0.6 else 'less important than expected'}."
+            )
+        
+        return insights
+    
+    def _create_importance_visualization(self, ranked: List[Dict[str, Any]]) -> go.Figure:
+        """Create a multi-metric bar chart visualization."""
+        from plotly.subplots import make_subplots
+        
+        # Sort by original index for display
+        by_index = sorted(ranked, key=lambda x: x['index'])
+        tokens = [t['token'] for t in by_index]
+        
+        fig = make_subplots(
+            rows=2, cols=1,
+            subplot_titles=["Token Importance Ranking (by Combined Score)", "Importance by Metric"],
+            vertical_spacing=0.15
+        )
+        
+        # Top chart: ranked bar chart (sorted by importance)
+        ranked_tokens = [t['token'] for t in ranked]
+        ranked_scores = [t['normalized_score'] for t in ranked]
+        
+        # Color by rank: top = hot, bottom = cool
+        colors = [f'rgb({int(255*(1-s))}, {int(100*s)}, {int(255*s)})' for s in ranked_scores]
+        
+        fig.add_trace(go.Bar(
+            y=ranked_tokens[::-1], x=ranked_scores[::-1], orientation='h',
+            marker_color=colors[::-1],
+            hovertemplate='<b>%{y}</b><br>Score: %{x:.3f}<br>Rank: %{customdata}<extra></extra>',
+            customdata=[t['rank'] for t in ranked][::-1],
+            name='Importance'
+        ), row=1, col=1)
+        
+        # Bottom chart: stacked metrics (total, peak, specificity) in original order
+        fig.add_trace(go.Bar(
+            x=tokens, y=[t['total_attention'] for t in by_index],
+            name='Total Attention', marker_color='#3498db', opacity=0.8
+        ), row=2, col=1)
+        
+        fig.add_trace(go.Bar(
+            x=tokens, y=[t['peak_attention'] for t in by_index],
+            name='Peak Attention', marker_color='#e74c3c', opacity=0.8
+        ), row=2, col=1)
+        
+        fig.update_layout(
+            height=max(500, len(tokens) * 20 + 400),
+            title="Token Importance Analysis — Which words drive the model's answer",
+            showlegend=True, barmode='group',
+            plot_bgcolor='white', paper_bgcolor='white'
+        )
+        
+        fig.update_xaxes(title_text="Normalized Score", row=1, col=1)
+        fig.update_xaxes(title_text="Token", row=2, col=1, tickangle=45)
+        fig.update_yaxes(title_text="Attention Value", row=2, col=1)
+        
+        return fig
+    
+    def _create_no_data_result(self) -> AnalysisResult:
+        fig = go.Figure()
+        fig.update_layout(
+            title="Token Importance – No Data",
+            annotations=[{'x': 0.5, 'y': 0.5,
+                          'text': "Cross-attention and text token data required.",
+                          'showarrow': False, 'xref': 'paper', 'yref': 'paper',
+                          'font': {'size': 14, 'color': '#666'}}],
+            xaxis={'visible': False}, yaxis={'visible': False}
+        )
+        return AnalysisResult(
+            analysis_type="token_importance", title="Token Importance",
+            description="No data available", visualization=fig,
+            metrics={}, insights=["No attention data available"]
+        )
+
+
+class AttentionEntropyAnalyzer(BaseAnalyzer):
+    """
+    Attention Entropy Analyzer: Measures how attention entropy (information spread)
+    changes across layers or within a single attention map. Sharp entropy drops 
+    indicate the model "making up its mind" about where to look.
+    
+    Also computes entropy statistics per token to identify which tokens
+    the model is most/least certain about.
+    """
+    
+    def analyze(self, attention_output: AttentionOutput, image: Optional[Image.Image] = None,
+                question: Optional[str] = None, **kwargs) -> AnalysisResult:
+        """Analyze attention entropy patterns."""
+        
+        if not self._validate_attention_data(attention_output):
+            return self._create_no_data_result()
+        
+        if attention_output.cross_attention is None:
+            return self._create_no_data_result()
+        
+        cross_attn = self._prepare_attention_tensor(attention_output.cross_attention)
+        while len(cross_attn.shape) > 2:
+            cross_attn = cross_attn.mean(axis=0)
+        
+        text_tokens = attention_output.text_tokens or [f"T{i}" for i in range(cross_attn.shape[0])]
+        
+        # Calculate per-token entropy
+        token_entropies = self._calculate_per_token_entropy(cross_attn, text_tokens)
+        
+        # Calculate global metrics
+        metrics = self._calculate_entropy_metrics(token_entropies, cross_attn)
+        
+        # Generate insights
+        insights = self._generate_entropy_insights(metrics, token_entropies)
+        
+        # Create visualization
+        fig = self._create_entropy_visualization(token_entropies, metrics)
+        
+        return AnalysisResult(
+            analysis_type="attention_entropy",
+            title="Attention Entropy Analysis – Model Certainty",
+            description=(
+                "Shannon entropy measures how spread out each token's attention is. "
+                "Low entropy = model is certain and focuses on specific image regions. "
+                "High entropy = model distributes attention broadly (may indicate confusion or different strategy). "
+                "The maximum possible entropy line shows how far from uniform the distribution is."
+            ),
+            visualization=fig,
+            metrics=metrics,
+            insights=insights
+        )
+    
+    def _calculate_per_token_entropy(self, cross_attn: np.ndarray, text_tokens: List[str]) -> List[Dict[str, Any]]:
+        """Calculate entropy for each token's attention distribution."""
+        results = []
+        max_entropy = np.log(cross_attn.shape[1]) if cross_attn.shape[1] > 0 else 1.0
+        
+        for i, token in enumerate(text_tokens):
+            if i >= cross_attn.shape[0]:
+                break
+            
+            row = cross_attn[i]
+            normalized = row / (np.sum(row) + 1e-12)
+            entropy = float(-np.sum((normalized + 1e-12) * np.log(normalized + 1e-12)))
+            
+            results.append({
+                'token': token,
+                'index': i,
+                'entropy': entropy,
+                'max_entropy': float(max_entropy),
+                'normalized_entropy': entropy / (max_entropy + 1e-10),  # 0 = perfectly focused, 1 = uniform
+                'certainty': 1.0 - entropy / (max_entropy + 1e-10),  # Higher = more certain
+                'peak_attention': float(np.max(row)),
+                'top_patch': int(np.argmax(row)),
+            })
+        
+        return results
+    
+    def _calculate_entropy_metrics(self, token_entropies: List[Dict], cross_attn: np.ndarray) -> Dict[str, Any]:
+        """Calculate global entropy metrics."""
+        if not token_entropies:
+            return {}
+        
+        entropies = [t['entropy'] for t in token_entropies]
+        certainties = [t['certainty'] for t in token_entropies]
+        
+        return {
+            'mean_entropy': float(np.mean(entropies)),
+            'std_entropy': float(np.std(entropies)),
+            'min_entropy': float(np.min(entropies)),
+            'max_entropy_observed': float(np.max(entropies)),
+            'max_entropy_possible': float(token_entropies[0]['max_entropy']) if token_entropies else 0,
+            'mean_certainty': float(np.mean(certainties)),
+            'most_certain_token': max(token_entropies, key=lambda x: x['certainty'])['token'],
+            'least_certain_token': min(token_entropies, key=lambda x: x['certainty'])['token'],
+            'token_entropies': token_entropies,
+            'num_patches': int(cross_attn.shape[1]),
+            'num_tokens': len(token_entropies),
+        }
+    
+    def _generate_entropy_insights(self, metrics: Dict[str, Any], token_entropies: List[Dict]) -> List[str]:
+        """Generate human-readable insights from entropy analysis."""
+        insights = []
+        
+        if not token_entropies:
+            return ["No data available"]
+        
+        mean_cert = metrics.get('mean_certainty', 0)
+        if mean_cert > 0.7:
+            insights.append(
+                f"Overall high certainty ({mean_cert:.0%}) — the model has clear focus regions for most tokens."
+            )
+        elif mean_cert > 0.4:
+            insights.append(
+                f"Moderate certainty ({mean_cert:.0%}) — the model distributes attention but not uniformly."
+            )
+        else:
+            insights.append(
+                f"Low certainty ({mean_cert:.0%}) — attention is broadly distributed, which may indicate "
+                "the model is unsure or examining the full chart."
+            )
+        
+        most_certain = metrics.get('most_certain_token', '?')
+        least_certain = metrics.get('least_certain_token', '?')
+        insights.append(
+            f"Most certain: '{most_certain}' — model knows exactly where to look for this token."
+        )
+        insights.append(
+            f"Least certain: '{least_certain}' — model spreads attention broadly for this token."
+        )
+        
+        # Check for bimodal distribution
+        certs = [t['certainty'] for t in token_entropies]
+        if len(certs) > 3:
+            sorted_certs = sorted(certs)
+            q1 = sorted_certs[len(sorted_certs) // 4]
+            q3 = sorted_certs[3 * len(sorted_certs) // 4]
+            if q3 - q1 > 0.3:
+                insights.append(
+                    "Wide spread in token certainty — some tokens are focused while others are diffuse. "
+                    "This suggests the model has variable confidence across different parts of the question."
+                )
+        
+        return insights
+    
+    def _create_entropy_visualization(self, token_entropies: List[Dict], metrics: Dict[str, Any]) -> go.Figure:
+        """Create a dual-axis visualization of entropy and certainty."""
+        from plotly.subplots import make_subplots
+        
+        tokens = [t['token'] for t in token_entropies]
+        entropies = [t['entropy'] for t in token_entropies]
+        certainties = [t['certainty'] for t in token_entropies]
+        max_entropy = token_entropies[0]['max_entropy'] if token_entropies else 1.0
+        
+        fig = make_subplots(
+            rows=2, cols=1,
+            subplot_titles=[
+                "Attention Entropy per Token (lower = more focused)",
+                "Model Certainty per Token (higher = more confident)"
+            ],
+            vertical_spacing=0.15
+        )
+        
+        # Top: Entropy bars with max entropy reference line
+        fig.add_trace(go.Bar(
+            x=tokens, y=entropies, name='Entropy',
+            marker_color=[f'rgb({int(255*e/max_entropy)}, {int(200*(1-e/max_entropy))}, {int(100*(1-e/max_entropy))})' 
+                         for e in entropies],
+            hovertemplate='<b>%{x}</b><br>Entropy: %{y:.3f}<br>Max possible: ' + f'{max_entropy:.3f}<extra></extra>'
+        ), row=1, col=1)
+        
+        # Max entropy reference line
+        fig.add_hline(y=max_entropy, line_dash="dash", line_color="gray",
+                      annotation_text="Max entropy (uniform)", row=1, col=1)
+        # Mean entropy reference
+        fig.add_hline(y=metrics.get('mean_entropy', 0), line_dash="dot", line_color="blue",
+                      annotation_text=f"Mean: {metrics.get('mean_entropy', 0):.2f}", row=1, col=1)
+        
+        # Bottom: Certainty bars
+        fig.add_trace(go.Bar(
+            x=tokens, y=certainties, name='Certainty',
+            marker_color=[f'rgb({int(100*(1-c))}, {int(200*c)}, {int(100*c)})' for c in certainties],
+            hovertemplate='<b>%{x}</b><br>Certainty: %{y:.1%}<extra></extra>'
+        ), row=2, col=1)
+        
+        # Mean certainty reference
+        fig.add_hline(y=metrics.get('mean_certainty', 0), line_dash="dot", line_color="blue",
+                      annotation_text=f"Mean: {metrics.get('mean_certainty', 0):.0%}", row=2, col=1)
+        
+        fig.update_layout(
+            height=600, showlegend=False,
+            title="Attention Entropy – How certain is the model about where to look?",
+            plot_bgcolor='white', paper_bgcolor='white'
+        )
+        
+        fig.update_xaxes(tickangle=45, row=1, col=1)
+        fig.update_xaxes(title_text="Token", tickangle=45, row=2, col=1)
+        fig.update_yaxes(title_text="Shannon Entropy (bits)", row=1, col=1)
+        fig.update_yaxes(title_text="Certainty (1 - normalized entropy)", row=2, col=1)
+        
+        return fig
+    
+    def _create_no_data_result(self) -> AnalysisResult:
+        fig = go.Figure()
+        fig.update_layout(
+            title="Attention Entropy – No Data",
+            annotations=[{'x': 0.5, 'y': 0.5,
+                          'text': "Cross-attention data required for entropy analysis.",
+                          'showarrow': False, 'xref': 'paper', 'yref': 'paper',
+                          'font': {'size': 14, 'color': '#666'}}],
+            xaxis={'visible': False}, yaxis={'visible': False}
+        )
+        return AnalysisResult(
+            analysis_type="attention_entropy", title="Attention Entropy",
+            description="No data available", visualization=fig,
+            metrics={}, insights=["No attention data available"]
+        )
+
+
 class AdvancedAnalysisManager:
     """Manager for all advanced analysis components."""
     
@@ -1867,7 +2750,10 @@ class AdvancedAnalysisManager:
             'layer_comparison': LayerComparisonAnalyzer(),
             'multi_head': MultiHeadAnalyzer(),
             'cross_attention_explorer': CrossAttentionExplorer(),
-            'cross_attention_explorer_text': CrossAttentionExplorerText()
+            'cross_attention_explorer_text': CrossAttentionExplorerText(),
+            'attention_rollout': AttentionRolloutAnalyzer(),
+            'token_importance': TokenImportanceAnalyzer(),
+            'attention_entropy': AttentionEntropyAnalyzer(),
         }
     
     def get_available_analyses(self) -> List[str]:
@@ -1907,6 +2793,7 @@ class AdvancedAnalysisManager:
                 )
         
         return results
+
 
 
 

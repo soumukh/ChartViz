@@ -1,6 +1,7 @@
 """
 Base model class for chart QA models with attention extraction capabilities.
 """
+import gc
 from abc import ABC, abstractmethod
 from typing import Dict, List, Optional, Tuple, Any, Union
 import torch
@@ -59,7 +60,7 @@ class BaseChartQAModel(ABC):
             device: Device to run the model on (auto-detected if None)
         """
         self.config = model_config
-        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = self._resolve_device(device)
         
         # Model components (to be initialized by subclasses)
         self.model: Optional[PreTrainedModel] = None
@@ -208,7 +209,7 @@ class BaseChartQAModel(ABC):
             List of (x, y) coordinates for each patch
         """
         patch_h, patch_w = self.config.patch_size
-        img_h, img_w = image.size
+        img_w, img_h = image.size  # PIL .size returns (width, height)
         
         patches = []
         for y in range(0, img_h, patch_h):
@@ -295,18 +296,31 @@ class BaseChartQAModel(ABC):
         
         return processed_image, processed_question
     
+    @staticmethod
+    def _resolve_device(device=None) -> str:
+        """Resolve device string to a valid PyTorch device.
+        
+        'auto', None, '' → 'cuda:0' (if available) else 'cpu'
+        'cuda'           → 'cuda:0' (explicit index required by HF)
+        'cuda:N'         → 'cuda:N' (pass through)
+        'cpu'            → 'cpu'    (pass through)
+        """
+        if device in (None, "", "auto"):
+            return "cuda:0" if torch.cuda.is_available() else "cpu"
+        if device == "cuda":
+            return "cuda:0" if torch.cuda.is_available() else "cpu"
+        return device
+    
     def _safe_dtype_conversion(self, tensor: torch.Tensor) -> torch.Tensor:
         """Safely convert tensor dtype for model compatibility."""
         if not torch.is_tensor(tensor):
             return tensor
             
         # Only convert float32 to half if on CUDA 
-        # Most models can handle half precision on GPU
-        if tensor.dtype == torch.float32 and self.device == "cuda":
+        if tensor.dtype == torch.float32 and "cuda" in self.device:
             try:
                 return tensor.half()
             except:
-                # If conversion fails, return original tensor
                 return tensor
         
         return tensor
@@ -344,14 +358,25 @@ class BaseChartQAModel(ABC):
         # self.unload_model()
     
     def unload_model(self) -> None:
-        """Unload model from memory."""
+        """Unload model from memory and free GPU resources."""
         self._clear_attention_hooks()
-        self.model = None
-        self.tokenizer = None
-        self.processor = None
+        
+        # Explicitly delete model components to release GPU memory
+        if self.model is not None:
+            del self.model
+            self.model = None
+        if self.tokenizer is not None:
+            del self.tokenizer
+            self.tokenizer = None
+        if self.processor is not None:
+            del self.processor
+            self.processor = None
+        
         self.is_loaded = False
         
-        # Clear GPU cache
+        # Force garbage collection and CUDA cleanup
+        gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+            torch.cuda.synchronize()
 

@@ -1,0 +1,367 @@
+"""
+DePlot model implementation for chart-to-table extraction with attention extraction.
+
+DePlot is a Pix2Struct-based model specialized in converting chart images
+to linearized data tables. Uses the same architecture as MatCha but is
+fine-tuned for structured table output.
+"""
+import time
+from typing import Dict, List, Optional, Tuple, Union, Any
+
+import torch
+import torch.nn.functional as F
+import numpy as np
+from PIL import Image
+from rich.console import Console
+from transformers import (
+    Pix2StructForConditionalGeneration,
+    Pix2StructProcessor,
+    AutoProcessor,
+)
+
+from .base_model import BaseChartQAModel, ModelPrediction, AttentionOutput
+from config import ModelConfig
+
+console = Console()
+
+
+class DePlotModel(BaseChartQAModel):
+    """DePlot model for chart-to-table extraction with attention extraction."""
+
+    def __init__(self, model_config: ModelConfig, device: Optional[str] = None):
+        super().__init__(model_config, device)
+        self.model_name = "deplot"
+
+    def load_model(self) -> None:
+        """Load DePlot model and processor."""
+        try:
+            console.print(f"Loading DePlot from {self.config.local_dir}")
+
+            if not torch.cuda.is_available():
+                raise RuntimeError("CUDA not available. DePlot requires GPU.")
+
+            # Load processor
+            try:
+                self.processor = Pix2StructProcessor.from_pretrained(
+                    str(self.config.local_dir),
+                    local_files_only=True,
+                )
+                console.print("✓ Loaded Pix2StructProcessor")
+            except Exception:
+                self.processor = AutoProcessor.from_pretrained(
+                    str(self.config.local_dir),
+                    local_files_only=True,
+                )
+                console.print("✓ Loaded AutoProcessor (fallback)")
+
+            # Load model with eager attention, directly onto target device.
+            # Use device_map to avoid meta tensor issues with accelerate.
+            self.model = Pix2StructForConditionalGeneration.from_pretrained(
+                str(self.config.local_dir),
+                local_files_only=True,
+                torch_dtype=torch.float16 if "cuda" in self.device else torch.float32,
+                attn_implementation="eager",
+                device_map={"": self.device},
+            )
+            console.print("✓ Loaded Pix2StructForConditionalGeneration with eager attention")
+
+            self.model.eval()
+            console.print(f"✓ Model loaded on {self.device}")
+
+            # Enable attention outputs
+            self.model.config.output_attentions = True
+            if hasattr(self.model, "decoder") and hasattr(self.model.decoder, "config"):
+                self.model.decoder.config.output_attentions = True
+                self.model.decoder.config.output_hidden_states = True
+            if hasattr(self.model, "encoder") and hasattr(self.model.encoder, "config"):
+                self.model.encoder.config.output_attentions = True
+
+            self.tokenizer = self.processor.tokenizer if hasattr(self.processor, "tokenizer") else None
+
+            self.is_loaded = True
+            console.print("✓ DePlot loaded successfully")
+
+        except Exception as e:
+            console.print(f"[red]Failed to load DePlot: {e}[/red]")
+            raise RuntimeError(f"DePlot loading failed: {e}")
+
+    def predict(self, image: Union[Image.Image, str], question: str) -> ModelPrediction:
+        """
+        Make a prediction using DePlot.
+
+        DePlot's primary task is chart-to-table. For QA, the question is passed
+        as the text header and the model generates a linearized table which can
+        then be used for downstream reasoning.
+        """
+        if not self.is_loaded:
+            raise RuntimeError("Model not loaded. Call load_model() first.")
+
+        start_time = time.time()
+        image, question = self.validate_inputs(image, question)
+
+        try:
+            inputs = self.processor(
+                images=image,
+                text=question,
+                return_tensors="pt",
+                max_patches=(self.config.max_image_size[0] // self.config.patch_size[0]) * (self.config.max_image_size[1] // self.config.patch_size[1]),
+            )
+
+            for k, v in inputs.items():
+                if torch.is_tensor(v):
+                    v = self._safe_dtype_conversion(v)
+                    inputs[k] = v.to(self.device)
+
+            with torch.no_grad():
+                outputs = self.model.generate(
+                    **inputs,
+                    max_new_tokens=512,  # DePlot generates longer table outputs
+                    return_dict_in_generate=True,
+                    output_scores=True,
+                )
+
+            answer = self.processor.decode(
+                outputs.sequences[0], skip_special_tokens=True
+            ).strip()
+
+            confidence = self._calculate_confidence(outputs.scores) if outputs.scores else 0.5
+
+            return ModelPrediction(
+                answer=answer,
+                confidence=confidence,
+                logits=outputs.scores[-1] if outputs.scores else None,
+                processing_time=time.time() - start_time,
+            )
+
+        except Exception as e:
+            console.print(f"[red]Prediction failed: {e}[/red]")
+            return ModelPrediction(
+                answer="Error during prediction",
+                confidence=0.0,
+                processing_time=time.time() - start_time,
+            )
+
+    def extract_attention(self, image: Union[Image.Image, str], question: str) -> AttentionOutput:
+        """Extract attention weights from DePlot."""
+        if not self.is_loaded:
+            raise RuntimeError("Model not loaded. Call load_model() first.")
+        if not self.config.supports_attention_extraction:
+            raise RuntimeError("This model does not support attention extraction.")
+
+        image, question = self.validate_inputs(image, question)
+
+        try:
+            self._setup_attention_hooks()
+
+            inputs = self.processor(
+                images=image,
+                text=question,
+                return_tensors="pt",
+                max_patches=(self.config.max_image_size[0] // self.config.patch_size[0]) * (self.config.max_image_size[1] // self.config.patch_size[1]),
+            )
+
+            for k, v in inputs.items():
+                if torch.is_tensor(v):
+                    v = self._safe_dtype_conversion(v)
+                    inputs[k] = v.to(self.device)
+
+            console.print(f"[blue]🔍 DePlot: Extracting attention for: {question[:50]}...[/blue]")
+
+            with torch.no_grad():
+                gen_outputs = self.model.generate(
+                    **inputs,
+                    max_new_tokens=5,
+                    output_attentions=True,
+                    output_hidden_states=True,
+                    return_dict_in_generate=True,
+                )
+
+                encoder_attentions = getattr(gen_outputs, "encoder_attentions", None)
+                decoder_attentions = getattr(gen_outputs, "decoder_attentions", None)
+                cross_attentions = getattr(gen_outputs, "cross_attentions", None)
+
+                if decoder_attentions and isinstance(decoder_attentions[0], tuple):
+                    decoder_attentions = decoder_attentions[0]
+                if cross_attentions and isinstance(cross_attentions[0], tuple):
+                    cross_attentions = cross_attentions[0]
+
+            # Get text tokens
+            if self.tokenizer:
+                text_tokens = self.tokenizer.convert_ids_to_tokens(gen_outputs.sequences[0])
+            else:
+                text_tokens = [f"token_{i}" for i in range(10)]
+
+            attention_output = self._build_attention_output(
+                encoder_attentions=encoder_attentions,
+                decoder_attentions=decoder_attentions,
+                cross_attentions=cross_attentions,
+                text_tokens=text_tokens,
+                image=image,
+            )
+
+            prediction = self.predict(image, question)
+            attention_output.predicted_answer = prediction.answer
+            attention_output.confidence_score = prediction.confidence
+
+            return attention_output
+
+        except Exception as e:
+            console.print(f"[red]Attention extraction failed: {e}[/red]")
+            raise RuntimeError(f"Attention extraction failed: {e}")
+        finally:
+            self._clear_attention_hooks()
+
+    def _build_attention_output(
+        self,
+        encoder_attentions,
+        decoder_attentions,
+        cross_attentions,
+        text_tokens: List[str],
+        image: Image.Image,
+    ) -> AttentionOutput:
+        """Build AttentionOutput from raw attention tensors."""
+        cross_attention = None
+        text_self_attention = None
+        image_self_attention = None
+
+        if cross_attentions and len(cross_attentions) > 0:
+            last_cross = cross_attentions[-1]
+            if torch.is_tensor(last_cross) and last_cross.numel() > 0:
+                cross_attention = last_cross.mean(dim=1)[0]
+                if cross_attention.max().item() == 0:
+                    cross_attention = None
+                else:
+                    console.print(f"[green]✓ Cross-attention: {cross_attention.shape}[/green]")
+
+        if decoder_attentions and len(decoder_attentions) > 0:
+            last_dec = decoder_attentions[-1]
+            if torch.is_tensor(last_dec) and last_dec.numel() > 0:
+                text_self_attention = last_dec.mean(dim=1)[0]
+
+        if encoder_attentions and len(encoder_attentions) > 0:
+            last_enc = encoder_attentions[-1]
+            if torch.is_tensor(last_enc) and last_enc.numel() > 0:
+                image_self_attention = last_enc.mean(dim=1)[0]
+
+        # Derive pseudo cross-attention as fallback
+        if cross_attention is None and encoder_attentions and decoder_attentions:
+            cross_attention = self._derive_pseudo_cross_attention(
+                encoder_attentions, decoder_attentions
+            )
+
+        image_patches = self.get_image_patches(image)
+
+        return AttentionOutput(
+            cross_attention=cross_attention,
+            text_self_attention=text_self_attention,
+            image_self_attention=image_self_attention,
+            text_tokens=text_tokens,
+            image_patch_coords=image_patches,
+            layer_count=len(encoder_attentions) if encoder_attentions else 0,
+            head_count=encoder_attentions[0].shape[1] if encoder_attentions and torch.is_tensor(encoder_attentions[0]) else 0,
+            image_size=image.size,
+            patch_size=self.config.patch_size,
+        )
+
+    def _derive_pseudo_cross_attention(self, encoder_attentions, decoder_attentions) -> Optional[torch.Tensor]:
+        """Derive pseudo cross-attention from self-attention patterns."""
+        try:
+            last_dec = decoder_attentions[-1]
+            last_enc = encoder_attentions[-1]
+            if not (torch.is_tensor(last_dec) and torch.is_tensor(last_enc)):
+                return None
+
+            text_importance = last_dec.mean(dim=1)[0].sum(dim=1)
+            image_importance = last_enc.mean(dim=1)[0].sum(dim=1)
+
+            cross = torch.outer(text_importance, image_importance)
+            total = cross.sum()
+            if total > 0:
+                cross = cross / total
+            console.print(f"[yellow]⚠️ Using derived pseudo cross-attention: {cross.shape}[/yellow]")
+            return cross
+        except Exception as e:
+            console.print(f"[yellow]Failed to derive pseudo cross-attention: {e}[/yellow]")
+            return None
+
+    def _calculate_confidence(self, scores: Tuple[torch.Tensor]) -> float:
+        if not scores:
+            return 0.5
+        max_probs = []
+        for score in scores:
+            probs = F.softmax(score, dim=-1)
+            max_probs.append(torch.max(probs).item())
+        return float(sum(max_probs) / len(max_probs))
+
+    def _is_attention_module(self, name: str, module: torch.nn.Module) -> bool:
+        attention_patterns = ["attention", "self_attn", "cross_attn", "multihead_attn"]
+        return any(p in name.lower() for p in attention_patterns)
+
+    def get_image_patches(self, image: Image.Image) -> List[Tuple[int, int]]:
+        """Get patch coordinates for visualization."""
+        patch_size = self.config.patch_size[0]
+        img_w, img_h = image.size
+
+        patches_x = max(1, img_w // patch_size)
+        patches_y = max(1, img_h // patch_size)
+
+        vis_x = min(patches_x, 32)
+        vis_y = min(patches_y, 32)
+
+        patches = []
+        for y in range(vis_y):
+            for x in range(vis_x):
+                px = int((x / vis_x) * img_w)
+                py = int((y / vis_y) * img_h)
+                patches.append((px, py))
+
+        return patches
+
+    def get_supported_features(self) -> List[str]:
+        return [
+            "cross_modal_attention",
+            "text_self_attention",
+            "image_self_attention",
+            "token_importance",
+            "patch_attention",
+            "confidence_estimation",
+            "advanced_statistical_analysis",
+            "attention_flow_analysis",
+            "layer_wise_analysis",
+            "multi_head_analysis",
+            "attention_rollout",
+            "token_importance_ranking",
+            "attention_entropy",
+        ]
+
+    def run_advanced_analysis(self, analysis_type: str, image: Union[Image.Image, str],
+                            question: str, **kwargs) -> Dict[str, Any]:
+        """Run advanced analysis on the model's attention patterns."""
+        if not self.is_loaded:
+            raise RuntimeError("Model not loaded. Call load_model() first.")
+
+        attention_output = self.extract_attention(image, question)
+
+        from components.advanced_analysis import AdvancedAnalysisManager
+        analysis_manager = AdvancedAnalysisManager()
+
+        processed_image = self.preprocess_image(image)
+
+        analysis_result = analysis_manager.run_analysis(
+            analysis_type=analysis_type,
+            attention_output=attention_output,
+            image=processed_image,
+            question=question,
+            **kwargs
+        )
+
+        return {
+            'analysis_type': analysis_result.analysis_type,
+            'title': analysis_result.title,
+            'description': analysis_result.description,
+            'metrics': analysis_result.metrics,
+            'insights': analysis_result.insights,
+            'visualization_data': analysis_result.visualization.to_dict() if analysis_result.visualization else None,
+            'raw_data': analysis_result.raw_data
+        }
+

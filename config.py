@@ -11,6 +11,8 @@ from enum import Enum
 class ModelType(Enum):
     """Supported model types for chart QA."""
     UNICHART = "unichart"
+    PIX2STRUCT = "pix2struct"
+    PALIGEMMA = "paligemma"
     VISION_TRANSFORMER = "vit"
     MULTIMODAL_TRANSFORMER = "multimodal"
 
@@ -97,7 +99,7 @@ class UIConfig:
 @dataclass
 class AppConfig:
     """Main application configuration."""
-    debug_mode: bool = True
+    debug_mode: bool = False
     port: int = 8051
     host: str = "0.0.0.0"
     auto_reload: bool = True
@@ -143,16 +145,49 @@ class ChartVizConfig:
                 supports_attention_extraction=True,
                 max_text_length=128
             ),
+            "matcha_chartqa": ModelConfig(
+                name="MatCha-ChartQA",
+                model_type=ModelType.PIX2STRUCT,
+                local_dir=self.paths.local_models_dir / "matcha-chartqa",
+                hf_repo="google/matcha-chartqa",
+                requires_vision=True,
+                max_image_size=(1024, 1024),  # Pix2Struct variable resolution
+                patch_size=(16, 16),
+                supports_attention_extraction=True,
+                max_text_length=512
+            ),
+            "deplot": ModelConfig(
+                name="DePlot",
+                model_type=ModelType.PIX2STRUCT,
+                local_dir=self.paths.local_models_dir / "deplot",
+                hf_repo="google/deplot",
+                requires_vision=True,
+                max_image_size=(1024, 1024),  # Pix2Struct variable resolution
+                patch_size=(16, 16),
+                supports_attention_extraction=True,
+                max_text_length=512
+            ),
+            "chartgemma": ModelConfig(
+                name="ChartGemma",
+                model_type=ModelType.PALIGEMMA,
+                local_dir=self.paths.local_models_dir / "chartgemma",
+                hf_repo="ahmed-masry/ChartGemma",
+                requires_vision=True,
+                max_image_size=(448, 448),  # PaliGemma fine-tuned resolution
+                patch_size=(14, 14),
+                supports_attention_extraction=True,
+                max_text_length=512
+            ),
             "qwen2.5-vl-7b": ModelConfig(
                 name="Qwen2.5-VL-7B-Instruct",
                 model_type=ModelType.VISION_TRANSFORMER,
                 local_dir=self.paths.local_models_dir / "qwen2.5-vl-7b",
                 hf_repo="Qwen/Qwen2.5-VL-7B-Instruct",
                 requires_vision=True,
-                max_image_size=(1024, 1024),  # Supports dynamic resolution
+                max_image_size=(1024, 1024),
                 patch_size=(28, 28),
                 supports_attention_extraction=True,
-                max_text_length=32768  # 32K context length
+                max_text_length=32768
             ),
             "llava_v1_5_7b": ModelConfig(
                 name="LLaVA-v1.5-7B",
@@ -171,10 +206,10 @@ class ChartVizConfig:
                 local_dir=self.paths.local_models_dir / "LLaVA_NeXT_Mistral_7B",
                 hf_repo="llava-hf/llava-v1.6-mistral-7b-hf",
                 requires_vision=True,
-                max_image_size=(672, 672),  # LLaVA-NeXT supports higher resolution
+                max_image_size=(672, 672),
                 patch_size=(14, 14),
                 supports_attention_extraction=True,
-                max_text_length=2048  # Longer context with Mistral backbone
+                max_text_length=2048
             )
         }
     

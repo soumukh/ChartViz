@@ -151,17 +151,18 @@ class LLaVAModel(BaseChartQAModel):
             console.print("✓ Processor loaded from local directory")
             
             # Load model with appropriate dtype and settings
+            # Note: Do NOT use low_cpu_mem_usage=True with device_map — it causes
+            # accelerate to create meta tensors that fail to materialize.
             model_kwargs = {
                 "local_files_only": True,
-                "torch_dtype": torch.float16 if self.device == "cuda" else torch.float32,
-                "low_cpu_mem_usage": True,
+                "torch_dtype": torch.float16 if "cuda" in self.device else torch.float32,
                 "trust_remote_code": True,
                 # Force eager attention to enable attention extraction
                 "attn_implementation": "eager"
             }
             
             # Add device mapping for CUDA with proper configuration
-            if self.device == "cuda" and torch.cuda.is_available():
+            if "cuda" in self.device and torch.cuda.is_available():
                 gpu_count = torch.cuda.device_count()
                 if APP_CONFIG.allow_multi_gpu and gpu_count > 1:
                     model_kwargs["device_map"] = "auto"
@@ -186,7 +187,7 @@ class LLaVAModel(BaseChartQAModel):
             console.print("✓ Model loaded from local directory")
             
             # Move to device if not using device_map
-            if self.device != "cuda" or not torch.cuda.is_available():
+            if "cuda" not in self.device or not torch.cuda.is_available():
                 self.model = self.model.to(self.device)
             
             self.model.eval()
@@ -364,7 +365,7 @@ class LLaVAModel(BaseChartQAModel):
                 raise RuntimeError("Model generated empty answer. Check model configuration and input processing.")
             
             # Calculate confidence from generation scores
-            confidence = self._calculate_confidence(outputs.scores) if outputs.scores else 0.8
+            confidence = self._calculate_confidence(outputs.scores) if outputs.scores else 0.5
             
             processing_time = time.time() - start_time
             
@@ -390,7 +391,7 @@ class LLaVAModel(BaseChartQAModel):
         """Calculate confidence score from generation scores."""
         try:
             if not scores:
-                return 0.8
+                return 0.5
             
             confidences = []
             for step_scores in scores:
@@ -403,7 +404,7 @@ class LLaVAModel(BaseChartQAModel):
             return float(avg_confidence)
             
         except Exception:
-            return 0.8
+            return 0.5
     
     def extract_attention(self, image: Union[Image.Image, str], question: str) -> AttentionOutput:
         """Extract attention weights from LLaVA for explainability."""
@@ -525,8 +526,7 @@ class LLaVAModel(BaseChartQAModel):
                 # LLaVA typically places image tokens at the beginning of the sequence
                 # The number of image patches can be estimated from the image size and patch size
                 try:
-                    # FIXED: More robust patch count calculation for LLaVA
-                    console.print(f"[blue]🔧 Using improved patch calculation logic...[/blue]")
+                    console.print(f"[blue]🔧 Using dynamic image token detection...[/blue]")
                     
                     # Get patch size from model config or use LLaVA default
                     patch_size = getattr(self.config, 'patch_size', 14)
@@ -535,102 +535,127 @@ class LLaVAModel(BaseChartQAModel):
                     
                     # LLaVA standard image processing size
                     vision_size = 336  # Standard LLaVA image size
-                    
-                    # Calculate patches without CLS token addition (common source of +1 error)
                     patches_per_side = vision_size // patch_size  # 336/14 = 24
                     base_patches = patches_per_side * patches_per_side  # 24*24 = 576
                     
                     console.print(f"[blue]Vision size: {vision_size}, Patch size: {patch_size}[/blue]")
                     console.print(f"[blue]Patches per side: {patches_per_side}, Base patches: {base_patches}[/blue]")
                     
-                    # Try different patch counts to find the correct one
-                    possible_patch_counts = [
-                        base_patches,           # 576 (without CLS)
-                        base_patches + 1,       # 577 (with CLS) 
-                        base_patches - 1,       # 575 (edge case)
-                        seq_len // 3,          # Conservative estimate
-                        seq_len // 4           # Very conservative
-                    ]
+                    # === DYNAMIC IMAGE TOKEN DETECTION ===
+                    # Use model's image_token_index to find actual image token positions
+                    image_token_id = None
+                    if hasattr(self.model, 'config') and hasattr(self.model.config, 'image_token_index'):
+                        image_token_id = self.model.config.image_token_index
                     
+                    image_start = None
+                    image_end = None
                     num_image_patches = None
-                    cross_attention = None
                     
-                    # Try each possible patch count
-                    for trial_patches in possible_patch_counts:
-                        if trial_patches <= 0 or trial_patches >= seq_len:
-                            continue
-                            
-                        console.print(f"[blue]Trying {trial_patches} image patches...[/blue]")
+                    if image_token_id is not None and "input_ids" in inputs:
+                        # Find positions of image tokens in the input sequence
+                        input_ids = inputs["input_ids"][0]  # [seq_len]
+                        image_mask = (input_ids == image_token_id)
+                        image_positions = torch.where(image_mask)[0]
                         
-                        # Check if this makes sense with sequence structure
-                        remaining_tokens = seq_len - trial_patches
-                        if remaining_tokens < 5:  # Need at least some text tokens
-                            console.print(f"[yellow]Too few text tokens ({remaining_tokens}), skipping[/yellow]")
-                            continue
-                        
-                        # Extract potential cross-attention: text tokens attending to image patches
-                        # Image tokens are at positions 4:(4+576), text tokens start after that
-                        image_start = 4
-                        image_end = image_start + trial_patches
-                        text_start = image_end
-                        
-                        if text_start < seq_len:
-                            # Text-to-image attention: text tokens attending to image patches
-                            trial_cross = avg_attention[0, text_start:, image_start:image_end]
+                        if len(image_positions) > 0:
+                            image_start = image_positions[0].item()
+                            image_end = image_positions[-1].item() + 1
+                            num_image_patches = len(image_positions)
+                            console.print(f"[green]✓ Found {num_image_patches} image tokens at positions [{image_start}:{image_end}] using image_token_index={image_token_id}[/green]")
                         else:
-                            trial_cross = torch.empty(0, 0)  # Invalid extraction
+                            # After model processing, image tokens get replaced by embeddings
+                            # The placeholder tokens may no longer appear; need alternative detection
+                            console.print(f"[yellow]⚠️ No image token IDs found (tokens replaced by embeddings). Using heuristic.[/yellow]")
+                    
+                    # Fallback: if dynamic detection didn't work, use structural analysis
+                    if image_start is None:
+                        console.print(f"[yellow]Using structural analysis to find image boundaries...[/yellow]")
                         
-                        # Validate this extraction makes sense
-                        if trial_cross.numel() > 0:
-                            # Check if attention values look realistic
-                            cross_mean = trial_cross.mean().item()
+                        # LLaVA v1.5 structure: [BOS] [SYS_TOKENS...] [IMAGE_TOKENS...] [TEXT_TOKENS...]
+                        # The image tokens form a contiguous block — find it by examining attention patterns
+                        # Image tokens attend uniformly to each other (high self-similarity)
+                        
+                        # Best approach: use known base_patches count and scan for correct offset
+                        best_image_start = None
+                        best_score = -1.0
+                        cross_attention = None
+                        
+                        # Scan possible start positions (typically 1-10 tokens before image block)
+                        for trial_start in range(0, min(20, seq_len - base_patches)):
+                            trial_end = trial_start + base_patches
+                            if trial_end >= seq_len:
+                                break
+                            
+                            text_start = trial_end
+                            remaining_text = seq_len - text_start
+                            if remaining_text < 3:
+                                continue
+                            
+                            # Extract cross-attention: text tokens attending to image patches
+                            trial_cross = avg_attention[0, text_start:, trial_start:trial_end]
+                            
+                            if trial_cross.numel() == 0:
+                                continue
+                            
+                            # Score this partition by attention quality
                             cross_std = trial_cross.std().item()
                             cross_max = trial_cross.max().item()
-                            
-                            console.print(f"[blue]Trial cross-attention stats: mean={cross_mean:.4f}, std={cross_std:.4f}, max={cross_max:.4f}[/blue]")
-                            
-                            # Good cross-attention should have:
-                            # 1. Reasonable variance (not all same values)
-                            # 2. Meaningful range of values
-                            # 3. Not be mostly zeros
                             non_zero_ratio = (trial_cross > 1e-6).float().mean().item()
+                            score = cross_std * non_zero_ratio * cross_max
                             
-                            console.print(f"[blue]Non-zero ratio: {non_zero_ratio:.3f}[/blue]")
-                            
-                            if cross_std > 1e-4 and non_zero_ratio > 0.1 and cross_max > 0.01:
-                                console.print(f"[green]✓ Found good cross-attention with {trial_patches} patches![/green]")
-                                num_image_patches = trial_patches
+                            if score > best_score:
+                                best_score = score
+                                best_image_start = trial_start
                                 cross_attention = trial_cross
-                                break
-                            else:
-                                console.print(f"[yellow]Cross-attention quality check failed for {trial_patches} patches[/yellow]")
-                    
-                    # If we found good cross-attention, use it
-                    if cross_attention is not None and num_image_patches is not None:
-                        processed["cross_attention"] = cross_attention
-                        console.print(f"[green]✓ Final cross-attention shape: {cross_attention.shape}[/green]")
                         
-                        # Add debug info to help diagnose issues
-                        processed["debug_info"] = {
-                            "num_image_patches": num_image_patches,
-                            "seq_len": seq_len,
-                            "patches_per_side": patches_per_side,
-                            "attention_mean": cross_attention.mean().item(),
-                            "attention_std": cross_attention.std().item(),
-                            "attention_max": cross_attention.max().item()
-                        }
-                    else:
-                        raise RuntimeError("Could not find valid cross-attention in model outputs")
+                        if best_image_start is not None and cross_attention is not None:
+                            image_start = best_image_start
+                            image_end = image_start + base_patches
+                            num_image_patches = base_patches
+                            console.print(f"[green]✓ Structural analysis found image tokens at [{image_start}:{image_end}] (score={best_score:.6f})[/green]")
+                        else:
+                            raise RuntimeError(f"Could not locate image tokens in sequence of length {seq_len}")
+                    
+                    # Extract final cross-attention if not already extracted during scanning
+                    text_start = image_end
+                    if cross_attention is None:
+                        cross_attention = avg_attention[0, text_start:, image_start:image_end]
+                    
+                    # Validate
+                    if cross_attention.numel() == 0:
+                        raise RuntimeError(f"Empty cross-attention: text_start={text_start}, image=[{image_start}:{image_end}], seq_len={seq_len}")
+                    
+                    cross_std = cross_attention.std().item()
+                    cross_max = cross_attention.max().item()
+                    non_zero_ratio = (cross_attention > 1e-6).float().mean().item()
+                    console.print(f"[blue]Cross-attention stats: std={cross_std:.6f}, max={cross_max:.6f}, non_zero={non_zero_ratio:.3f}[/blue]")
+                    
+                    if cross_std < 1e-6:
+                        console.print(f"[yellow]⚠️ Cross-attention has very low variance — may be unreliable[/yellow]")
+                    
+                    processed["cross_attention"] = cross_attention
+                    console.print(f"[green]✓ Final cross-attention shape: {cross_attention.shape}[/green]")
+                    
+                    processed["debug_info"] = {
+                        "num_image_patches": num_image_patches,
+                        "image_start": image_start,
+                        "image_end": image_end,
+                        "seq_len": seq_len,
+                        "patches_per_side": patches_per_side,
+                        "attention_mean": cross_attention.mean().item(),
+                        "attention_std": cross_std,
+                        "attention_max": cross_max
+                    }
                     
                     # Store self-attention for text tokens
-                    if seq_len > num_image_patches:
-                        text_self_attention = avg_attention[0, num_image_patches:, num_image_patches:]
+                    if text_start < seq_len:
+                        text_self_attention = avg_attention[0, text_start:, text_start:]
                         if text_self_attention.numel() > 0:
                             processed["text_self_attention"] = text_self_attention
                     
                     # Store self-attention for image tokens
                     if num_image_patches > 0:
-                        image_self_attention = avg_attention[0, :num_image_patches, :num_image_patches]
+                        image_self_attention = avg_attention[0, image_start:image_end, image_start:image_end]
                         if image_self_attention.numel() > 0:
                             processed["image_self_attention"] = image_self_attention
                             
@@ -752,6 +777,9 @@ class LLaVAModel(BaseChartQAModel):
             "attention_flow_analysis",
             "layer_wise_analysis",
             "multi_head_analysis",
+            "attention_rollout",
+            "token_importance_ranking",
+            "attention_entropy",
             "llava_specific_analysis"
         ]
     

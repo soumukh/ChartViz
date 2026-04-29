@@ -17,8 +17,7 @@ from transformers import (
     AutoModel, AutoTokenizer, AutoProcessor, 
     AutoModelForCausalLM, AutoModelForSeq2SeqLM,
     VisionEncoderDecoderModel, AutoConfig,
-    Pix2StructForConditionalGeneration,
-    LlavaNextProcessor, LlavaNextForConditionalGeneration
+    Pix2StructForConditionalGeneration
 )
 
 from config import config, ModelConfig
@@ -99,13 +98,15 @@ class ModelDownloader:
     
     def _estimate_model_size(self, model_config) -> float:
         """Estimate model size in GB based on model type and configuration."""
-        # These are rough estimates based on typical model sizes
         size_estimates = {
-            "unichart": 3.2,  # UniChart is typically around 3.2GB
-            "pix2struct": 2.8,  # Pix2Struct base is around 2.8GB
-            "donut": 2.1,  # Donut is typically around 2.1GB
-            "llava_next": 14.0,  # LLaVA-NeXT is around 14GB
-            "llava": 13.0,  # LLaVA v1.5 is around 13GB
+            "unichart": 3.2,
+            "pix2struct": 2.8,
+            "donut": 2.1,
+            "matcha": 1.3,
+            "deplot": 1.3,
+            "chartgemma": 6.0,
+            "llava": 14.0,
+            "qwen": 15.0,
         }
         
         model_name = model_config.name.lower()
@@ -113,7 +114,6 @@ class ModelDownloader:
             if key in model_name:
                 return size
         
-        # Default estimate for unknown models
         return 2.5
     
     def _load_model_with_auto_detection(self, hf_repo: str, cache_dir: str, model_id: str):
@@ -147,32 +147,51 @@ class ModelDownloader:
             Pix2StructForConditionalGeneration,
             VisionEncoderDecoderModel,
             AutoModelForCausalLM,
-            AutoModelForSeq2SeqLM
+            AutoModelForSeq2SeqLM,
+            LlavaForConditionalGeneration
         )
         
         # Import model-specific classes
-        from transformers import (
-            Blip2ForConditionalGeneration,
-            GitForCausalLM,
-            LlavaForConditionalGeneration
-        )
+        try:
+            from transformers import PaliGemmaForConditionalGeneration
+        except ImportError:
+            PaliGemmaForConditionalGeneration = None
         
         strategies = {
             "unichart": {
                 "class": VisionEncoderDecoderModel,
                 "kwargs": {}
             },
+            "unichart-chartqa": {
+                "class": VisionEncoderDecoderModel,
+                "kwargs": {}
+            },
+            "matcha_chartqa": {
+                "class": Pix2StructForConditionalGeneration,
+                "kwargs": {}
+            },
+            "deplot": {
+                "class": Pix2StructForConditionalGeneration,
+                "kwargs": {}
+            },
+            "chartgemma": {
+                "class": PaliGemmaForConditionalGeneration if PaliGemmaForConditionalGeneration else AutoModelForCausalLM,
+                "kwargs": {"torch_dtype": torch.bfloat16, "low_cpu_mem_usage": True}
+            },
             "llava_v1_5_7b": {
                 "class": LlavaForConditionalGeneration,
                 "kwargs": {"torch_dtype": torch.float16, "low_cpu_mem_usage": True}
             },
             "llava_next_mistral_7b": {
-                "class": LlavaNextForConditionalGeneration,
+                "class": LlavaForConditionalGeneration,
                 "kwargs": {"torch_dtype": torch.float16, "low_cpu_mem_usage": True}
-            }
+            },
+            "qwen2.5-vl-7b": {
+                "class": AutoModelForCausalLM,
+                "kwargs": {"torch_dtype": torch.float16, "low_cpu_mem_usage": True}
+            },
         }
         
-        # Return specific strategy or fallback
         return strategies.get(model_id, {
             "class": VisionEncoderDecoderModel,
             "kwargs": {}
@@ -255,10 +274,6 @@ class ModelDownloader:
             console.print(f"[green]✓ Model {model_id} already downloaded. Use --force to redownload.[/green]")
             return True
         
-        # Show special info panel for LLaVA-NeXT
-        if model_id == "llava_next_mistral_7b":
-            self._show_llava_next_info()
-        
         console.print(f"[bold blue]Downloading {model_config.name}...[/bold blue]")
         console.print(f"Repository: {model_config.hf_repo}")
         console.print(f"Local path: {model_config.local_dir}")
@@ -310,17 +325,16 @@ class ModelDownloader:
                     processor_kwargs = loading_strategy.get('kwargs', {})
                     
                     # For Pix2Struct models, use the specific processor
-                    if model_id in ["pix2struct", "unichart"]:
+                    if model_id in ["pix2struct", "unichart", "matcha_chartqa", "deplot"]:
                         from transformers import Pix2StructProcessor
                         processor = Pix2StructProcessor.from_pretrained(
                             model_config.hf_repo,
                             **processor_kwargs
                         )
-                    # For LLaVA-NeXT models, use the specific processor
-                    elif model_id == "llava_next_mistral_7b":
-                        processor = LlavaNextProcessor.from_pretrained(
+                    elif model_id == "chartgemma":
+                        processor = AutoProcessor.from_pretrained(
                             model_config.hf_repo,
-                            cache_dir=str(model_config.local_dir)
+                            **processor_kwargs
                         )
                     else:
                         processor = AutoProcessor.from_pretrained(
@@ -344,24 +358,6 @@ class ModelDownloader:
         except Exception as e:
             console.print(f"[red]Error downloading {model_config.name}: {str(e)}[/red]")
             return False
-    
-    def _show_llava_next_info(self) -> None:
-        """Display detailed information about LLaVA-NeXT model."""
-        info_panel = Panel(
-            "[bold cyan]LLaVA-NeXT (v1.6) - Mistral-7B[/bold cyan]\n\n"
-            "[white]Model:[/white] llava-hf/llava-v1.6-mistral-7b-hf\n"
-            "[white]Size:[/white] ~14 GB\n"
-            "[white]Architecture:[/white] Vision-Language Model\n"
-            "[white]Features:[/white]\n"
-            "  • High-resolution image support (up to 672x672)\n"
-            "  • Improved visual reasoning\n"
-            "  • Mistral-7B language backbone\n"
-            "  • Cross-attention extraction support\n"
-            "  • Enhanced chart understanding\n",
-            title="Model Information",
-            border_style="blue"
-        )
-        console.print(info_panel)
     
     def _print_model_info(self, model_config: ModelConfig) -> None:
         """Print information about the downloaded model."""

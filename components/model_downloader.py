@@ -194,13 +194,13 @@ def create_download_interface():
         dbc.CardBody([
             # Chart QA Models Section
             html.Div([
-                html.H6("🔥 Chart QA Fine-tuned Models (Recommended)", className="text-primary mb-3"),
+                html.H6("Chart QA Fine-tuned Models (Recommended)", className="text-primary mb-3"),
                 html.Div(id="chart-qa-models-list"),
             ], className="mb-4"),
             
             # Base Models Section  
             html.Div([
-                html.H6("📊 Base Models", className="text-muted mb-3"),
+                html.H6("Base Models", className="text-muted mb-3"),
                 html.Div(id="base-models-list"),
             ])
         ])

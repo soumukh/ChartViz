@@ -87,6 +87,55 @@ def create_question_analysis_layout():
     ], className="h-100")
 
 
+def create_quick_analysis_buttons():
+    """Create individual quick access buttons for each analysis type."""
+    
+    # Define all analysis buttons with consistent styling
+    buttons = [
+        ("quick-focus-heatmap-btn", "fas fa-fire", "Focus Heatmap", "danger"),
+        ("quick-intensity-map-btn", "fas fa-bullseye", "Intensity Map", "warning"),
+        ("quick-token-importance-btn", "fas fa-eye", "Token Importance", "info"),
+        ("quick-stats-btn", "fas fa-chart-line", "Quick Stats", "success"),
+        ("quick-statistical-btn", "fas fa-chart-bar", "Statistical", "primary"),
+        ("quick-attention-flow-btn", "fas fa-stream", "Attention Flow", "secondary"),
+        ("quick-layer-comparison-btn", "fas fa-layer-group", "Layer Compare", "dark"),
+        ("quick-multi-head-btn", "fas fa-sitemap", "Multi-Head", "info"),
+        ("quick-cross-attention-explorer-btn", "fas fa-crosshairs", "Cross-Attention", "danger"),
+        ("quick-cross-attention-text-btn", "fas fa-comments", "Question Tokens", "secondary"),
+    ]
+    
+    # Split evenly into two rows of 5
+    row1_buttons = buttons[:5]
+    row2_buttons = buttons[5:]
+    
+    def make_row(btns):
+        cols = []
+        for btn_id, icon_cls, label, color in btns:
+            cols.append(
+                dbc.Col([
+                    dbc.Button([
+                        html.I(className=f"{icon_cls} me-2"),
+                        label
+                    ], id=btn_id, color=color, size="sm", outline=True, className="w-100")
+                ], width=True)  # width=True distributes evenly
+            )
+        return dbc.Row(cols, className="g-2 mb-2")
+    
+    return dbc.Card([
+        dbc.CardHeader([
+            html.H5([
+                html.I(className="fas fa-bolt me-2"),
+                "Quick Analysis"
+            ], className="mb-0")
+        ]),
+        dbc.CardBody([
+            html.P("Select an analysis type below:", className="text-muted mb-3", style={"fontSize": "0.85rem"}),
+            make_row(row1_buttons),
+            make_row(row2_buttons),
+        ], className="p-3")
+    ], className="mt-3")
+
+
 def register_callbacks(app, model_manager):
     """Register callbacks for the question analysis component."""
     @app.callback(

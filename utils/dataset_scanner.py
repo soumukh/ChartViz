@@ -124,6 +124,9 @@ class DatasetScanner:
         
         for file_path in dataset_dir.iterdir():
             if file_path.is_file() and file_path.suffix in self.supported_data_formats:
+                # Skip metadata.json — it's a dataset descriptor, not sample data
+                if file_path.name == 'metadata.json':
+                    continue
                 data_files.append(file_path)
         
         return data_files

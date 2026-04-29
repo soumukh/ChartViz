@@ -123,7 +123,24 @@ class AttentionHeatmapOverlay:
         
         # Add annotated image
         img_array = np.array(annotated_image)
-        fig.add_trace(go.Image(z=img_array))
+        fig.add_trace(go.Image(z=img_array, name="Chart Image"))
+        
+        # Add color legend entries for each top region
+        # Generate same HSV colors as _create_annotated_image
+        import colorsys
+        num_colors = max(len(top_indices), 10)
+        for i in range(len(top_indices)):
+            hue = i / num_colors
+            r, g, b = colorsys.hsv_to_rgb(hue, 0.9, 1.0)
+            hex_color = f"#{int(r*255):02X}{int(g*255):02X}{int(b*255):02X}"
+            rank = len(top_indices) - i  # Rank 1 = highest attention
+            fig.add_trace(go.Scatter(
+                x=[None], y=[None],
+                mode='markers',
+                marker=dict(size=12, color=hex_color, symbol='square'),
+                name=f"Rank {rank}: {top_values[i]:.4f}",
+                showlegend=True
+            ))
         
         # Add attention statistics
         fig.add_annotation(
@@ -146,7 +163,17 @@ class AttentionHeatmapOverlay:
             yaxis=dict(showticklabels=False, showgrid=False, zeroline=False),
             height=600,
             margin=dict(l=10, r=10, t=50, b=10),
-            showlegend=False
+            showlegend=True,
+            legend=dict(
+                title="Region Rank (Attention Score)",
+                bgcolor="rgba(255,255,255,0.9)",
+                bordercolor="black",
+                borderwidth=1,
+                x=1.0,
+                y=1.0,
+                xanchor="left",
+                yanchor="top"
+            )
         )
         
         return fig
@@ -344,12 +371,25 @@ class AttentionHeatmapOverlay:
                                patch_size: Tuple[int, int],
                                blur_radius: float = 2.0) -> np.ndarray:
         """Create a high-resolution attention heatmap with gaussian blur."""
-        patch_w, patch_h = patch_size
+        # Validate patch_size
+        if patch_size is None:
+            patch_w, patch_h = 14, 14
+        elif isinstance(patch_size, (int, float)):
+            patch_w = patch_h = max(1, int(patch_size))
+        elif isinstance(patch_size, (list, tuple)) and len(patch_size) >= 2:
+            patch_w = max(1, int(patch_size[0]))
+            patch_h = max(1, int(patch_size[1]))
+        else:
+            patch_w, patch_h = 14, 14
+        
+        patch_w = max(1, patch_w)
+        patch_h = max(1, patch_h)
+        
         img_w, img_h = image_size
         
         # Calculate grid dimensions
-        grid_w = img_w // patch_w
-        grid_h = img_h // patch_h
+        grid_w = max(1, img_w // patch_w)
+        grid_h = max(1, img_h // patch_h)
         
         # Handle size mismatch
         expected_patches = grid_w * grid_h
@@ -413,7 +453,11 @@ class AttentionHeatmapOverlay:
                               top_indices: np.ndarray,
                               top_values: np.ndarray,
                               patch_size: Tuple[int, int]) -> Image.Image:
-        """Create an annotated image with top attention regions marked."""
+        """Create an annotated image with top attention regions marked.
+        
+        Handles edge cases where attention tokens don't match the image grid,
+        patch coordinates fall outside image bounds, or patch_size is invalid.
+        """
         # Create a copy of the image
         annotated = image.copy()
         draw = ImageDraw.Draw(annotated)
@@ -421,41 +465,104 @@ class AttentionHeatmapOverlay:
         # Try to load a font
         try:
             font = ImageFont.truetype("arial.ttf", 20)
-        except:
+        except Exception:
             font = ImageFont.load_default()
         
-        patch_w, patch_h = patch_size
         img_w, img_h = image.size
-        grid_w = img_w // patch_w
         
-        # Colors for different attention levels
-        colors = ["#FF0000", "#FF4500", "#FFA500", "#FFD700", "#FFFF00"]
+        # --- Validate patch_size ---
+        if patch_size is None:
+            # Fallback: assume a reasonable default (14x14 is common for ViT)
+            patch_w, patch_h = 14, 14
+        elif isinstance(patch_size, (int, float)):
+            patch_w = patch_h = max(1, int(patch_size))
+        elif isinstance(patch_size, (list, tuple)) and len(patch_size) >= 2:
+            patch_w = max(1, int(patch_size[0]))
+            patch_h = max(1, int(patch_size[1]))
+        else:
+            patch_w, patch_h = 14, 14
+        
+        # Guard against zero (shouldn't happen after max(1,...) but be safe)
+        patch_w = max(1, patch_w)
+        patch_h = max(1, patch_h)
+        
+        grid_w = img_w // patch_w
+        grid_h = img_h // patch_h
+        
+        # Guard against zero grid dimensions (image smaller than a single patch)
+        if grid_w < 1 or grid_h < 1:
+            return annotated  # Can't annotate — return original image
+        
+        total_grid_patches = grid_w * grid_h
+        
+        # --- Remap indices if attention tokens don't match the grid ---
+        # The model may produce a different number of attention tokens than
+        # grid_w * grid_h. We need to remap into the valid grid range.
+        num_attention_tokens = int(np.max(top_indices)) + 1 if len(top_indices) > 0 else 0
+        
+        if num_attention_tokens > total_grid_patches and total_grid_patches > 0:
+            # Remap: scale the indices proportionally into the grid range
+            scale_factor = total_grid_patches / num_attention_tokens
+            top_indices = (top_indices.astype(np.float64) * scale_factor).astype(np.int64)
+            top_indices = np.clip(top_indices, 0, total_grid_patches - 1)
+        
+        # Generate distinct colors for any number of regions using HSV
+        import colorsys
+        num_colors = max(len(top_indices), 10)
+        colors = []
+        for ci in range(num_colors):
+            hue = ci / num_colors  # spread evenly around color wheel
+            r, g, b = colorsys.hsv_to_rgb(hue, 0.9, 1.0)
+            colors.append(f"#{int(r*255):02X}{int(g*255):02X}{int(b*255):02X}")
         
         for i, (patch_idx, attention_val) in enumerate(zip(top_indices, top_values)):
+            patch_idx = int(patch_idx)
+            
             # Convert patch index to grid coordinates
             grid_y = patch_idx // grid_w
             grid_x = patch_idx % grid_w
             
             # Convert to pixel coordinates
-            x1 = grid_x * patch_w
-            y1 = grid_y * patch_h
-            x2 = min(x1 + patch_w, img_w)
-            y2 = min(y1 + patch_h, img_h)
+            x0 = grid_x * patch_w
+            y0 = grid_y * patch_h
+            x1 = x0 + patch_w
+            y1 = y0 + patch_h
+            
+            # Clamp to image bounds
+            x0 = max(0, min(x0, img_w - 1))
+            y0 = max(0, min(y0, img_h - 1))
+            x1 = max(x0 + 1, min(x1, img_w))  # Ensure x1 > x0
+            y1 = max(y0 + 1, min(y1, img_h))  # Ensure y1 > y0
+            
+            # Skip if the rectangle is degenerate (shouldn't happen after clamping)
+            if x1 <= x0 or y1 <= y0:
+                continue
             
             # Choose color based on attention rank
             color = colors[min(i, len(colors) - 1)]
             
-            # Draw rectangle
-            draw.rectangle([x1, y1, x2, y2], outline=color, width=3)
+            # Draw rectangle around the attention region
+            draw.rectangle([x0, y0, x1, y1], outline=color, width=3)
             
-            # Add attention value label
+            # Add attention value label above the rectangle
             label = f"{attention_val:.3f}"
-            bbox = draw.textbbox((x1, y1), label, font=font)
-            label_bg = [x1, y1 - (bbox[3] - bbox[1]) - 2, 
-                       x1 + (bbox[2] - bbox[0]) + 4, y1]
+            bbox = draw.textbbox((x0, y0), label, font=font)
+            label_h = bbox[3] - bbox[1]
+            label_w = bbox[2] - bbox[0]
+            
+            # Position label above the box; if at top edge, place it inside
+            if y0 - label_h - 2 >= 0:
+                # Label above the rectangle
+                label_y0 = y0 - label_h - 2
+                label_y1 = y0
+            else:
+                # Label inside the rectangle (at the top)
+                label_y0 = y0
+                label_y1 = y0 + label_h + 2
+            
+            label_bg = [x0, label_y0, x0 + label_w + 4, label_y1]
             draw.rectangle(label_bg, fill=color)
-            draw.text((x1 + 2, y1 - (bbox[3] - bbox[1]) - 1), label, 
-                     fill="white", font=font)
+            draw.text((x0 + 2, label_y0 + 1), label, fill="white", font=font)
         
         return annotated
     
